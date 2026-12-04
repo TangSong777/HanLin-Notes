@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -18,16 +19,29 @@ class Settings:
     def load(self) -> "Settings":
         if self.path.exists():
             try:
-                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+                values = json.loads(self.path.read_text(encoding="utf-8"))
+                self.data = values if isinstance(values, dict) else {}
             except Exception:
                 self.data = {}
         return self
 
     def save(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        text = json.dumps(self.data, ensure_ascii=False, indent=2)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.root, prefix=".settings-", suffix=".tmp", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(text)
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ---------------- 通用 ----------------
     def get(self, key: str, default=None):
@@ -37,17 +51,20 @@ class Settings:
         self.update({key: value})
 
     def update(self, values: dict) -> None:
-        change = self.data | values
+        self._commit(self.data | values)
+
+    def _commit(self, change: dict) -> None:
         if change == self.data:
             return
         original, self.data = self.data, change
         try:
             self.save()
-        except OSError:
+        except (OSError, TypeError, ValueError):
             self.data = original
             raise
 
     def drop(self, key: str) -> None:
         if key in self.data:
-            self.data.pop(key, None)
-            self.save()
+            change = self.data.copy()
+            del change[key]
+            self._commit(change)

@@ -1,8 +1,11 @@
 """打开时恢复上次的视图与笔记。"""
 import shutil
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
+from PyQt5.QtCore import Qt
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 from timodesk.store import Library
@@ -54,6 +57,14 @@ w2.show()
 app.processEvents()
 check("恢复主题", w2.view == ("topic", t2.id))
 check("恢复笔记", w2.editor.note is not None and w2.editor.note.id == n2.id)
+
+with patch.object(w2, "_show_note_actions") as actions:
+    QTest.keyClick(w2.note_list, Qt.Key_F10, Qt.ShiftModifier)
+    QTest.keyClick(w2.note_list, Qt.Key_Menu)
+    card = w2.note_list.currentItem()
+    anchor = w2.note_list.viewport().mapToGlobal(w2.note_list.visualItemRect(card).center())
+    check("键盘菜单操作当前笔记并贴在卡片旁",
+          actions.call_count == 2 and all(call.args == (n2, anchor) for call in actions.call_args_list))
 
 # 切到归档视图后再开
 w2.select_nav("archived")

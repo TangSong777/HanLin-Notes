@@ -1,10 +1,11 @@
 """Application tooltips with HanLin's shared tooltip appearance."""
 from __future__ import annotations
 
+import sys
 from math import ceil
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer
-from PyQt5.QtGui import QAbstractTextDocumentLayout, QColor, QPainter, QPalette, QPen, QTextDocument, QTextOption
+from PyQt5.QtGui import QAbstractTextDocumentLayout, QColor, QFont, QPainter, QPalette, QPen, QTextDocument, QTextOption
 from PyQt5.QtWidgets import QApplication, QAbstractItemView, QWidget
 
 from .theme import C
@@ -19,7 +20,7 @@ class _TipBubble(QWidget):
         self.setAttribute(Qt.WA_QuitOnClose, False)
         self.document = QTextDocument(self)
         self.document.setDocumentMargin(0)
-        font = QApplication.font()
+        font = QFont("Microsoft YaHei UI") if sys.platform == "win32" else QApplication.font()
         font.setPixelSize(12)
         self.document.setDefaultFont(font)
         option = QTextOption()
@@ -60,6 +61,7 @@ class HoverTips(QObject):
         super().__init__(app)
         self.bubble = None
         self.owner = None
+        self._hide_signals = []
         self.anchor = QRect()
         self.expire = QTimer(self)
         self.expire.setSingleShot(True)
@@ -70,6 +72,12 @@ class HoverTips(QObject):
     def hide(self, *_):
         self.expire.stop()
         self.owner = None
+        signals, self._hide_signals = self._hide_signals, []
+        for signal in signals:
+            try:
+                signal.disconnect(self.hide)
+            except (RuntimeError, TypeError):
+                pass  # Qt may have already removed connections during destruction.
         if self.bubble is not None:
             self.bubble.hide()
 
@@ -84,6 +92,9 @@ class HoverTips(QObject):
                 self.hide()
             elif watched is self.owner and kind in (QEvent.Leave, QEvent.Hide, QEvent.ToolTipChange):
                 self.hide()
+            elif kind in (QEvent.Move, QEvent.Resize, QEvent.Hide, QEvent.ParentChange, QEvent.EnabledChange):
+                if isinstance(watched, QWidget) and (watched is self.owner or watched.isAncestorOf(self.owner)):
+                    self.hide()
         return False
 
     def _show(self, widget, event):
@@ -92,24 +103,49 @@ class HoverTips(QObject):
         parent = widget.parentWidget()
         view = widget if isinstance(widget, QAbstractItemView) else parent
         text = ""
+        item_view = None
         rect = QRect(widget.mapToGlobal(QPoint()), widget.size())
         if isinstance(view, QAbstractItemView) and widget in (view.viewport(), view):
             viewport = view.viewport()
             index = view.indexAt(viewport.mapFromGlobal(position))
             text = index.data(Qt.ToolTipRole) if index.isValid() else ""
             if text:
+                item_view = view
                 owner = viewport
                 item = view.visualRect(index).intersected(viewport.rect())
                 rect = QRect(viewport.mapToGlobal(item.topLeft()), item.size())
         if not text:
             text = widget.toolTip()
         if not text:
+            self.hide()
             return False
+        ancestor = owner
+        while not ancestor.isWindow():
+            ancestor = ancestor.parentWidget()
+            if ancestor is None:
+                break
+            rect = rect.intersected(QRect(ancestor.mapToGlobal(QPoint()), ancestor.size()))
+        if not owner.isVisible() or not owner.isEnabled() or not rect.contains(position):
+            self.hide()
+            event.accept()
+            return True
+        self.hide()
         if self.bubble is None:
             self.bubble = _TipBubble()
         self.owner = owner
         self.anchor = rect
-        self.bubble.show_tip(str(text), position)
-        self.expire.start(max(4000, min(12000, len(str(text)) * 65)))
+        self._hide_signals.append(owner.destroyed)
+        if item_view is not None:
+            model = item_view.model()
+            self._hide_signals.extend((
+                model.dataChanged, model.layoutAboutToBeChanged, model.modelAboutToBeReset,
+                model.rowsAboutToBeInserted, model.rowsAboutToBeRemoved, model.rowsAboutToBeMoved,
+                item_view.horizontalScrollBar().valueChanged, item_view.verticalScrollBar().valueChanged,
+            ))
+        for signal in self._hide_signals:
+            signal.connect(self.hide)
+        text = str(text)
+        self.bubble.show_tip(text, position)
+        self.expire.start(max(4000, min(12000, len(text) * 65)))
         event.accept()
         return True

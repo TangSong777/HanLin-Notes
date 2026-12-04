@@ -24,10 +24,13 @@ def enabled() -> bool:
         from ctypes import byref, windll
         from ctypes.wintypes import BOOL
 
-        flag = BOOL()
-        # SPI_GETCLIENTAREAANIMATION = 0x1042
-        if windll.user32.SystemParametersInfoW(0x1042, 0, byref(flag), 0):
-            return bool(flag.value)
+        for setting in (0x1042, 0x103E):  # SPI_GETCLIENTAREAANIMATION, SPI_GETUIEFFECTS
+            flag = BOOL()
+            if not windll.user32.SystemParametersInfoW(setting, 0, byref(flag), 0):
+                return False
+            if not flag.value:
+                return False
+        return True
     return QApplication.isEffectEnabled(Qt.UI_General)
 
 

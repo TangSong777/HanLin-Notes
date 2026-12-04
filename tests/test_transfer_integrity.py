@@ -1,11 +1,16 @@
 """Local note transfer keeps attachment identity and rolls back failed batches."""
 import json
+import os
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from timodesk.exporter import export_markdown_tree, export_zip
+from PyQt5.QtCore import QLockFile
+
+from timodesk.exporter import (
+    MARKDOWN_EXPORT_LOCK, export_markdown_note, export_markdown_tree, export_zip,
+)
 from timodesk.importer import import_export
 from timodesk.store import Library
 
@@ -85,7 +90,6 @@ with TemporaryDirectory() as temp:
         raise AssertionError("unsafe path was accepted")
     assert files(target.root) == stable and not (root / "escape.txt").exists()
 
-    import os
     replace_file = os.replace
 
     def fail_index(src, dst):
@@ -103,4 +107,78 @@ with TemporaryDirectory() as temp:
     assert files(target.root) == stable
     assert target.content(same_id) == "本地已编辑"
 
-print("PASS 附件按内容去重、同名冲突、重复导出、损坏包与提交失败回滚")
+with TemporaryDirectory() as temp:
+    root = Path(temp)
+    source = Library(root / "library").load()
+    topic = source.add_topic("单条导出")
+    attachment = "图 (正面).png"
+    source.attachment_path(attachment).write_bytes(b"fresh image")
+    source.attachment_path("alias.png").write_bytes(b"fresh image")
+    text = (
+        f'![带标题](<attachments/{attachment}> "图")\n'
+        "![复用](attachments/alias.png)\n"
+        "![保留缺失引用](attachments/missing.png)\n"
+    )
+    note = source.add_note(topic.id, "article", text, "导出")
+    original_source = files(source.root)
+    out = root / "output" / "笔记.md"
+    destination = out.parent / "attachments"
+    destination.mkdir(parents=True)
+    (destination / attachment).write_bytes(b"old image")
+
+    result = export_markdown_note(source, note, out)
+    assert result == {"attachments": 1, "reused": 1, "missing": 1}
+    markdown = out.read_text(encoding="utf-8")
+    uri = "attachments/%E5%9B%BE%20%28%E6%AD%A3%E9%9D%A2%29-2.png"
+    assert markdown.count(uri) == 2 and f'{uri} "图"' in markdown
+    assert "](attachments/missing.png)" in markdown
+    assert (destination / attachment).read_bytes() == b"old image"
+    assert (destination / "图 (正面)-2.png").read_bytes() == b"fresh image"
+    assert len(list(destination.iterdir())) == 2
+    assert export_markdown_note(source, note, out) == {"attachments": 0, "reused": 2, "missing": 1}
+    assert files(source.root) == original_source
+
+    for export, protected in [
+        (lambda path: export_markdown_note(source, note, path), source.note_path(note.id)),
+        (lambda path: export_markdown_note(source, note, path), source.json_path),
+        (lambda path: export_markdown_tree(source, path), source.root),
+        (lambda path: export_zip(source, path), source.attachments_dir / "export.zip"),
+    ]:
+        try:
+            export(protected)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("export accepted a managed location")
+        assert files(source.root) == original_source
+
+    lock = QLockFile(str(out.parent / MARKDOWN_EXPORT_LOCK))
+    assert lock.tryLock(0)
+    try:
+        try:
+            export_markdown_note(source, note, out)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("parallel export was not excluded")
+    finally:
+        lock.unlock()
+
+    rollback = files(out.parent)
+    source.attachment_path(attachment).write_bytes(b"newer image")
+
+    def fail_export(src, dst):
+        if Path(dst) == out:
+            raise PermissionError("simulated publish failure")
+        return replace_file(src, dst)
+
+    with patch("timodesk.exporter.os.replace", fail_export):
+        try:
+            export_markdown_note(source, note, out)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("injected export failure did not occur")
+    assert files(out.parent) == rollback
+
+print("PASS 附件按内容去重、同名冲突、重复导出、受管路径、损坏包与提交失败回滚")

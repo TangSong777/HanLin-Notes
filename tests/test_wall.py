@@ -1,16 +1,18 @@
 """图片墙：拖入文件、Ctrl+V 粘贴、Delete 删除。"""
+import os
 import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, ".")
-from PyQt5.QtGui import QColor, QImage
+from PyQt5.QtGui import QColor, QImage, QPainter
 from PyQt5.QtWidgets import QApplication
 
 from timodesk.render import render
 from timodesk.store import Library
 from timodesk.ui.editor import ImageWall
 from timodesk.ui.theme import app_qss
+from timodesk.ui.widgets import NoteCardDelegate
 
 app = QApplication(sys.argv)
 app.setStyleSheet(app_qss())
@@ -80,6 +82,42 @@ check("墙上也少一张", ed.wall.count() == 2)
 # 重载后仍在
 lib2 = Library(str(base)).load()
 check("重载仍是两张", len(lib2.notes[g.id].images) == 2)
+
+cached = ed.wall.item(0).icon().cacheKey()
+ed.set_note(g)
+check("重复打开图库复用缩略图", cached == ed.wall.item(0).icon().cacheKey())
+attachment = lib.attachment_abspath(g.images[0])
+older = attachment.stat().st_mtime_ns
+replacement = QImage(100, 80, QImage.Format_RGB32)
+replacement.fill(QColor("#145AAA"))
+assert replacement.save(str(attachment), "PNG")
+os.utime(attachment, ns=(older, older + 2_000_000_000))
+ed.set_note(g)
+updated = ed.wall.item(0).icon()
+check("图片被覆盖后读取新版", updated.pixmap(200, 200).toImage().pixelColor(100, 100).name() == "#145aaa")
+attachment.write_bytes(b"not an image")
+ed.set_note(g)
+check("损坏图片显示可理解的状态", ed.wall.item(0).text() == "无法读取图片")
+
+delegate = NoteCardDelegate(lib)
+check("坏图不显示封面", delegate._cover(g) is None)
+cover_source = QImage(400, 300, QImage.Format_RGB32)
+cover_source.fill(QColor("#0000aa"))
+paint = QPainter(cover_source)
+paint.fillRect(0, 0, 133, 300, QColor("#aa0000"))
+paint.fillRect(267, 0, 133, 300, QColor("#00aa00"))
+paint.end()
+assert cover_source.save(str(attachment), "PNG")
+delegate.refresh_covers()
+cover = delegate._cover(g)
+image = cover.toImage()
+check("封面保留居中方形画幅", [image.pixelColor(x, 59).name() for x in (23, 59, 94)]
+      == ["#aa0000", "#0000aa", "#00aa00"])
+delegate.refresh_covers()
+check("刷新列表后复用未改变的封面", delegate._cover(g).cacheKey() == cover.cacheKey())
+attachment.unlink()
+delegate.refresh_covers()
+check("刷新列表后移除已丢失的封面", delegate._cover(g) is None)
 
 # 空剪贴板
 app.clipboard().clear()

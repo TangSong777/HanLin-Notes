@@ -90,5 +90,47 @@ src = open("timodesk/ui/main_window.py", encoding="utf-8").read()
 check("主窗口不再用 QInputDialog", "QInputDialog" not in src)
 check("主窗口用 InputDialog", "InputDialog(" in src)
 
+# Ctrl+K reuses the real branded dialog and keeps its selection across modal focus.
+from PyQt5.QtCore import QTimer
+from PyQt5.QtGui import QTextCursor
+from timodesk.render import render
+
+D.InputDialog = InputDialog
+editor = w2.editor
+check("Ctrl+K 测试笔记已打开", editor.note is not None)
+editor.edit.setPlainText("原文 [方括号]、*符号* 和 <b>")
+editor.edit.selectAll()
+seen = []
+
+
+def enter_link():
+    dialog = app.activeModalWidget()
+    seen.append(isinstance(dialog, InputDialog))
+    if dialog is None:
+        return
+    dialog.edit.setText("file:///C:/readme.txt")
+    dialog._ok()
+    seen.append(dialog.isVisible() and dialog.value is None and dialog._error.isVisible())
+    dialog.edit.setText("example.com/a(b) c")
+    dialog.edit.returnPressed.emit()
+
+
+QTimer.singleShot(100, enter_link)
+editor._insert_link()
+check("链接用自绘输入框并拒绝不可打开的协议", seen == [True, True])
+html_link = render(editor.edit.toPlainText(), lib2.root)
+check("选区符号与地址空格可正常预览",
+      'href="https://example.com/a(b)%20c"' in html_link and "原文 [方括号]、*符号* 和 &lt;b&gt;" in html_link)
+editor.edit.undo()
+check("插入链接可一次撤销", editor.edit.toPlainText() == "原文 [方括号]、*符号* 和 <b>")
+editor.edit.moveCursor(QTextCursor.End)
+QTimer.singleShot(100, lambda: app.activeModalWidget().reject())
+editor._insert_link()
+check("取消不改正文", editor.edit.toPlainText() == "原文 [方括号]、*符号* 和 <b>")
+check("保留邮件链接", editor._link_destination("mailto:test@example.com") == "mailto:test@example.com")
+editor.edit.setReadOnly(True)
+editor._insert_link()
+check("只读笔记不允许插入", editor.edit.toPlainText() == "原文 [方括号]、*符号* 和 <b>")
+
 print(f"\ntotal: {ok} / {total}")
 sys.exit(0 if ok == total else 1)

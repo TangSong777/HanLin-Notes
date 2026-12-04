@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from ctypes import wintypes
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,11 +10,13 @@ from types import SimpleNamespace
 from PyQt5.QtCore import (
     QEvent,
     QPoint,
+    QRectF,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
 )
-from PyQt5.QtGui import QCursor, QKeySequence
+from PyQt5.QtGui import QColor, QKeySequence, QPainter
 from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QTextBrowser,
@@ -31,6 +34,7 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMenu,
     QPushButton,
+    QScrollArea,
     QShortcut,
     QSizePolicy,
     QToolButton,
@@ -39,18 +43,19 @@ from PyQt5.QtWidgets import (
 )
 
 import re
-import shutil
+import sys
 
-from ..exporter import export_zip, note_markdown
+from ..exporter import (
+    check_export_destination, export_markdown_note, export_output, export_zip, note_markdown,
+)
 from ..settings import Settings
 from ..importer import import_export
 from ..store import NOTE_TYPES, TYPE_LABELS, Library, Note
 from ..undo import Command, UndoStack
 from .dialogs import DuplicatesDialog, HistoryDialog, ProgressDialog, confirm, error, info
 from .editor import NoteEditor
-from .theme import NOTE_COLORS, apply_theme, color_icon, resolve as resolve_theme
+from .theme import C, NOTE_COLORS, apply_theme, color_icon, resolve as resolve_theme
 from .title_bar import (
-    FrameEdge,
     HTBOTTOM,
     HTBOTTOMLEFT,
     HTBOTTOMRIGHT,
@@ -60,13 +65,22 @@ from .title_bar import (
     HTTOPLEFT,
     HTTOPRIGHT,
     RESIZE_BORDER,
+    RESIZE_CORNER,
+    WINDOW_RADIUS,
     WM_NCHITTEST,
     TitleBar,
-    rounded_mask,
+    rounded_outline,
 )
 from .motion import BASE, SmoothWheel, attach_hover
 from .widgets import AutoFadeScrollBar, NoteCardDelegate, NoteList, TopicDelegate, TopicList
 from .visuals import Notice, WorkspaceStack, glyph
+
+
+WM_NCCALCSIZE = 0x0083
+GWL_STYLE = -16
+WS_THICKFRAME = 0x00040000
+WINDOW_BORDER = 2
+SWP_RECALCULATE_FRAME = 0x0037  # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
 
 
 class ImportCanceled(Exception):
@@ -79,12 +93,14 @@ class MainWindow(QMainWindow):
         self.lib = lib
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window | Qt.WindowSystemMenuHint
                             | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
+        self.setObjectName("NotesWindow")
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.view = ("all", None)  # (kind, topic_id)
         self._pending_save = None
         self._search_buf = ""
         self.setWindowTitle("寒淋笔记")
         self.resize(1280, 830)
-        self.setMinimumSize(980, 620)
+        self.setMinimumSize(820, 460)
         self.tray = None
         self.setAcceptDrops(True)
         self.settings = Settings(self.lib.root)
@@ -121,10 +137,10 @@ class MainWindow(QMainWindow):
 
     # ---------------- 工作台 ----------------
     def _build_ui(self):
-        central = QWidget(objectName="Root")
+        central = QWidget()
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(1, 1, 1, 1)
+        outer.setContentsMargins(WINDOW_BORDER, WINDOW_BORDER, WINDOW_BORDER, WINDOW_RADIUS)
         outer.setSpacing(0)
         self.title_bar = TitleBar(self, self._build_commands())
         outer.addWidget(self.title_bar)
@@ -134,7 +150,8 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(workbench)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(self._build_navigation())
+        self.navigation_rail = self._build_navigation()
+        layout.addWidget(self.navigation_rail)
         self.workspace = WorkspaceStack()
         self.library_page = self._build_library_page()
         self.document_page = self._build_document_page()
@@ -144,9 +161,6 @@ class MainWindow(QMainWindow):
         outer.addWidget(workbench, 1)
 
         self.statusBar().hide()
-        self._edge = FrameEdge(central)
-        self._edge.setGeometry(central.rect())
-        self._edge.raise_()
         self.notice = Notice(central)
         self._sync_chrome_icons()
 
@@ -456,7 +470,11 @@ class MainWindow(QMainWindow):
         self.editor.requestNewNote.connect(self.new_note)
         self.editor.actionsRequested.connect(self._show_document_actions)
         column.addWidget(self.editor, 1)
-        return page
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        return scroll
 
     def _sync_chrome_icons(self):
         self._search_action.setIcon(glyph("search"))
@@ -481,9 +499,8 @@ class MainWindow(QMainWindow):
 
     def _open_grid_note(self, item):
         note = self.lib.notes.get(item.data(Qt.UserRole)) if item is not None else None
-        if note is None:
+        if note is None or not self.save_now():
             return
-        self.save_now()
         if self.editor.note is not note:
             self.editor.set_note(note, focus=False)
         self._open_document()
@@ -501,12 +518,14 @@ class MainWindow(QMainWindow):
         topic = self.lib.topics.get(note.topic_id)
         self.document_topic.setText("回收站" if note.state == "trash" else topic.name if topic else "")
 
-    def _show_library(self, *, focus=False):
+    def _show_library(self, *, focus=False) -> bool:
         if self.workspace.currentWidget() is self.document_page:
-            self.save_now()
+            if not self.save_now():
+                return False
             self.workspace.open_page(self.library_page, -1)
         if focus:
             self.note_list.setFocus()
+        return True
 
     def _open_search_result(self):
         if not self.search.text().strip():
@@ -624,6 +643,8 @@ class MainWindow(QMainWindow):
         self._reload_notes(select_id=current.id if current else None, animate=False)
 
     def undo(self):
+        if not self.save_now():
+            return None
         label = self.undo_stack.undo()
         if label:
             self._toast(f"已撤销：{label}")
@@ -632,6 +653,8 @@ class MainWindow(QMainWindow):
         return label
 
     def redo(self):
+        if not self.save_now():
+            return None
         label = self.undo_stack.redo()
         if label:
             self._toast(f"已重做：{label}")
@@ -715,6 +738,9 @@ class MainWindow(QMainWindow):
             else:
                 self.nav.setCurrentRow(0)
             return
+        if not self._show_library():
+            self._sync_corner()
+            return
         self.nav.blockSignals(True)
         self.nav.setCurrentRow(-1)
         self.nav.blockSignals(False)
@@ -725,7 +751,6 @@ class MainWindow(QMainWindow):
         self.topic_list.blockSignals(False)
         self.view = (kind, None)
         self._sync_corner()
-        self._show_library()
         self._reload_notes(animate=True)
 
     def _sync_corner(self):
@@ -753,6 +778,10 @@ class MainWindow(QMainWindow):
     def _on_nav_changed(self, row: int):
         if row < 0:
             return
+        if not self._show_library():
+            with QSignalBlocker(self.nav):
+                self.nav.setCurrentRow(0 if self.view[0] == "all" else -1)
+            return
         kind = "all"
         self._clear_search()
         self.topic_list.blockSignals(True)
@@ -761,7 +790,6 @@ class MainWindow(QMainWindow):
         self.topic_list.blockSignals(False)
         self.view = (kind, None)
         self._sync_corner()
-        self._show_library()
         self._reload_notes(animate=True)
 
     def _on_topic_changed(self, row: int):
@@ -770,13 +798,16 @@ class MainWindow(QMainWindow):
         it = self.topic_list.item(row)
         if not it:
             return
+        if not self._show_library():
+            self.refresh_topics()
+            return
         topic = it.data(Qt.UserRole)
         self._clear_search()
         self.nav.blockSignals(True)
         self.nav.setCurrentRow(-1)
         self.nav.blockSignals(False)
         self.view = ("topic", topic.id)
-        self._show_library()
+        self._sync_corner()
         self._reload_notes(animate=True)
 
     def _topic_menu(self, pos):
@@ -812,6 +843,8 @@ class MainWindow(QMainWindow):
                 if self.view == ("topic", topic.id):
                     self._reload_notes()
         elif act is a_delete:
+            if not self.save_now():
+                return
             cnt = self.lib.topic_note_count(topic.id) - self.lib.topic_note_count(topic.id, "trash")
             if cnt:
                 if not confirm(
@@ -869,7 +902,8 @@ class MainWindow(QMainWindow):
     def _set_topic_filter(self, mode: str):
         if mode == self.topic_filter:
             return
-        self._flush_save()
+        if not self.save_now():
+            return
         self.settings.set("topic_filter", mode)
         self.topic_filter = mode
         self.refresh_topics()
@@ -991,26 +1025,26 @@ class MainWindow(QMainWindow):
         elif kind == "topic":
             t = self.lib.topics.get(tid)
             title = t.name if t else "主题"
-        self.header_label.setText(title)
-
-        delegate = self.note_list.itemDelegate()
-        if delegate is not None:
-            delegate.show_topic = kind in ("all", "archived") or bool(self._search_buf)
-            delegate.term = self._search_buf or ""
-
-        notes = self._current_notes()
         if self._search_buf:
             # 搜索和手机版一样是「全库搜索」：当前在回收站里才只搜回收站
-            if kind == "trash":
-                pool = notes
-            else:
-                pool = self.lib.sorted_notes(state="active")
-            notes = self.lib.search(self._search_buf, pool=pool)
+            notes = self.lib.search(self._search_buf, state="trash" if kind == "trash" else "active")
             # 搜索结果也跟着当前的排序方式走，不然和列表其它时候不一致
             order = "created" if kind == "all" else self.sort_mode
             if order != "updated":
                 self.lib.sort_notes(notes, order)
-            self.header_label.setText("搜索结果")
+        else:
+            notes = self._current_notes()
+        target = select_id or (self.editor.note.id if self.editor.note else None)
+        found = next((row for row, note in enumerate(notes) if note.id == target), -1) if target else -1
+        next_note = notes[found] if found >= 0 else None
+        if next_note is not self.editor.note and not self.save_now():
+            return
+        delegate = self.note_list.itemDelegate()
+        if delegate is not None:
+            delegate.refresh_covers()
+            delegate.show_topic = kind in ("all", "archived") or bool(self._search_buf)
+            delegate.term = self._search_buf or ""
+        self.header_label.setText("搜索结果" if self._search_buf else title)
         self.header_label.setToolTip(title if not self._search_buf else self._search_buf)
         # 「全部笔记」固定按时间，排序菜单在这里没有意义，置灰并说明
         fixed = kind == "all"
@@ -1056,26 +1090,17 @@ class MainWindow(QMainWindow):
             self.empty_create.setVisible(kind not in ("trash", "archived") and not self._search_buf)
             self._sync_empty_icon()
 
-        # 保留当前选中
-        target = select_id or (self.editor.note.id if self.editor.note else None)
-        found = -1
-        if target:
-            for i in range(self.note_list.count()):
-                if self.note_list.item(i).data(Qt.UserRole) == target:
-                    found = i
-                    break
         if found >= 0:
             self.note_list.blockSignals(True)
             self.note_list.setCurrentRow(found)
             self.note_list.blockSignals(False)
             if select_id:
                 self._smooth_scroll_to(found)
-            note = self.lib.notes.get(target)
-            if self.editor.note is not note:
-                self.editor.set_note(note, focus=False)
+            if self.editor.note is not next_note:
+                self.editor.set_note(next_note, focus=False)
             else:
                 self.editor.refresh_note_meta()
-            self._sync_document_topic(note)
+            self._sync_document_topic(next_note)
         else:
             self.note_list.blockSignals(True)
             self.note_list.setCurrentRow(-1)
@@ -1159,9 +1184,17 @@ class MainWindow(QMainWindow):
         it = self.note_list.item(row)
         if not it:
             return
-        self._flush_save()
         nid = it.data(Qt.UserRole)
         note = self.lib.notes.get(nid)
+        if note is None or note is self.editor.note:
+            return
+        if not self.save_now():
+            current = self.editor.note
+            previous = next((i for i in range(self.note_list.count())
+                             if current and self.note_list.item(i).data(Qt.UserRole) == current.id), -1)
+            with QSignalBlocker(self.note_list):
+                self.note_list.setCurrentRow(previous)
+            return
         self.editor.set_note(note, focus=False)
 
     def _note_menu(self, pos):
@@ -1183,7 +1216,8 @@ class MainWindow(QMainWindow):
         note = self.lib.notes.get(note_id)
         if not note:
             return
-        self._flush_save()
+        if not self.save_now():
+            return
         dlg = HistoryDialog(self, self.lib, note_id)
         if dlg.exec_() != QDialog.Accepted:
             return
@@ -1408,7 +1442,8 @@ class MainWindow(QMainWindow):
 
     # ---------------- 编辑保存 ----------------
     def new_note(self, note_type: str = "note", *, topic_id: str | None = None):
-        self.save_now()
+        if not self.save_now():
+            return
         kind, tid = self.view
         topic_id = topic_id or (tid if kind == "topic" else None)
         if not topic_id:
@@ -1522,8 +1557,11 @@ class MainWindow(QMainWindow):
         term = text.strip()
         if term == self._search_buf:
             return
+        if not self._show_library():
+            with QSignalBlocker(self.search):
+                self.search.setText(self._search_buf)
+            return
         self._search_buf = term
-        self._show_library()
         self._search_timer.start()
 
     def _apply_search(self):
@@ -1593,6 +1631,8 @@ class MainWindow(QMainWindow):
 
     def _import_text_file(self, path: str):
         """把 .md / .txt 拖进来 → 在当前主题新建一条笔记。"""
+        if not self.save_now():
+            return
         try:
             raw = Path(path).read_bytes()
         except OSError as exc:
@@ -1742,6 +1782,8 @@ class MainWindow(QMainWindow):
 
     def empty_trash(self):
         """回收站里彻底删掉，和手机版一样有二次确认。"""
+        if not self.save_now():
+            return
         notes = self.lib.sorted_notes(state="trash")
         if not notes:
             info(self, "清空回收站", "回收站是空的。")
@@ -1757,7 +1799,8 @@ class MainWindow(QMainWindow):
         self._toast(f"已永久删除 {n} 条笔记")
 
     def toggle_topic_archive(self, topic):
-        self._flush_save()
+        if not self.save_now():
+            return
         archive = topic.state != "archived"
         label = "归档主题" if archive else "取消归档主题"
         children = [n.id for n in self.lib.notes.values() if n.topic_id == topic.id]
@@ -1816,7 +1859,8 @@ class MainWindow(QMainWindow):
 
     def dedupe_dialog(self):
         """找出正文完全相同的笔记，勾选后移到回收站。"""
-        self._flush_save()
+        if not self.save_now():
+            return
         groups = self.lib.duplicate_groups()
         if not groups:
             info(self, "没有发现重复笔记", "所有笔记的正文都不相同。")
@@ -1886,6 +1930,8 @@ class MainWindow(QMainWindow):
         self._toast(f"已清理 {n} 个文件")
 
     def export_zip(self):
+        if not self.save_now():
+            return
         path, _ = QFileDialog.getSaveFileName(
             self, "导出笔记包", f"HanLin_Notes_Export_{_stamp()}.zip", "ZIP (*.zip)"
         )
@@ -1905,6 +1951,8 @@ class MainWindow(QMainWindow):
     def backup_dialog(self):
         from .dialogs import BackupDialog
 
+        if not self.save_now():
+            return
         d = BackupDialog(self, self.lib)
         if d.exec_() and d.restored:
             self.editor.set_note(None)
@@ -1966,9 +2014,6 @@ class MainWindow(QMainWindow):
 
     def _export_markdown(self, note: Note):
         content = self.lib.content(note.id)
-        md = note_markdown(note, content)
-        # 导出包用 ../../../attachments/，单独导出时改成相对当前目录
-        md = md.replace("../../../attachments/", "attachments/")
         t = self.lib.topics.get(note.topic_id)
         title = note.display_title(content, t.name if t else "")
         safe = re.sub(r'[\\/:*?"<>|]', "_", title).strip()[:60] or "未命名"
@@ -1977,21 +2022,16 @@ class MainWindow(QMainWindow):
             return
         p = Path(path)
         try:
-            p.write_text(md, encoding="utf-8")
-            copied = 0
-            for rel in sorted(set(re.findall(r"\]\((attachments/[^)\s]+)\)", md))):
-                name = rel.split("/", 1)[1]
-                src = self.lib.attachment_abspath(name)
-                if src and Path(src).exists():
-                    dst = p.parent / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
-                    copied += 1
+            counts = export_markdown_note(self.lib, note, p)
         except OSError as e:
-            error(self, "导出失败", f"写入文件时出错：\n{e}")
+            error(self, "导出失败", str(e))
             return
-        extra = f"，图片 {copied} 张" if copied else ""
-        info(self, "已导出", f"已保存到\n{p}{extra}")
+        details = []
+        if counts["attachments"] or counts["reused"]:
+            details.append(f"附件新增 {counts['attachments']} 个，复用 {counts['reused']} 个。")
+        if counts["missing"]:
+            details.append(f"原笔记缺少 {counts['missing']} 个附件。已保留正文中的引用。")
+        info(self, "已导出", "\n".join([f"已保存到\n{p}", *details]))
 
     def _export_pdf(self, note: Note):
         """用 Markdown 预览的排版生成浅底 PDF。"""
@@ -2007,38 +2047,48 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "导出为 PDF", f"{safe}.pdf", "PDF (*.pdf)")
         if not path:
             return
+        out = Path(path)
+        try:
+            check_export_destination(self.lib, out)
+        except OSError as failure:
+            error(self, "导出失败", str(failure))
+            return
         doc = QTextDocument()
         doc.setHtml(render(content, self.lib.root, for_print=True))
         doc.setDocumentMargin(0)
         printer = QPrinter(QPrinter.HighResolution)
         printer.setOutputFormat(QPrinter.PdfFormat)
-        printer.setOutputFileName(path)
         printer.setPageMargins(16, 16, 16, 16, QPrinter.Millimeter)
         try:
-            doc.print_(printer)
-        except Exception as e:  # pragma: no cover - 打印机子系统异常
-            error(self, "导出失败", f"写入 PDF 时出错：\n{e}")
+            with export_output(out) as temp:
+                printer.setOutputFileName(str(temp))
+                doc.print_(printer)
+                with temp.open("rb") as generated:
+                    if generated.read(5) != b"%PDF-":
+                        raise OSError("没有生成 PDF，请换个位置再试。")
+        except Exception as e:
+            error(self, "导出失败", f"写入 PDF 时出错。\n{e}")
             return
-        if not Path(path).exists():
-            error(self, "导出失败", "没有生成文件，请换个位置再试。")
-            return
-        self._toast(f"已导出 {Path(path).name}")
+        self._toast(f"已导出 {out.name}")
 
     def export_md_tree(self):
         """导出成「主题/笔记.md + attachments/」，方便交给别的编辑器。"""
         from ..exporter import export_markdown_tree
 
+        if not self.save_now():
+            return
         out = QFileDialog.getExistingDirectory(self, "选择导出位置", str(Path.home()))
         if not out:
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            counts = export_markdown_tree(self.lib, out)
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                counts = export_markdown_tree(self.lib, out)
+            finally:
+                QApplication.restoreOverrideCursor()
         except OSError as e:
-            QApplication.restoreOverrideCursor()
-            error(self, "导出失败", f"写入时出错：\n{e}")
+            error(self, "导出失败", str(e))
             return
-        QApplication.restoreOverrideCursor()
         info(
             self,
             "导出完成",
@@ -2077,7 +2127,6 @@ class MainWindow(QMainWindow):
         self._sync_chrome_icons()
         self.note_list.viewport().update()
         self.topic_list.viewport().update()
-        self._edge.update()
         self.editor.refresh_theme()
         self.update()
 
@@ -2140,15 +2189,22 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):  # noqa: N802
         keep_running = self.tray is not None and not self._quitting
+        if not self.save_now():
+            e.ignore()
+            return
+        try:
+            self.lib.save()
+        except OSError as exc:
+            self._save_failed(exc)
+            e.ignore()
+            return
         if not keep_running and getattr(self, "autosync", None) is not None:
             self.autosync.stop()
         self._save_geometry()
         self._save_view()
-        self.save_now()
-        self.lib.save()
         if keep_running:
             e.ignore()
-            self.showMinimized()
+            self.hide()
             return
         super().closeEvent(e)
 
@@ -2159,29 +2215,63 @@ class MainWindow(QMainWindow):
         else:
             self.showMaximized()
         self.title_bar.sync_max_button()
-        self._apply_mask()
+        self._apply_frame()
 
-    def _apply_mask(self):
+    def _apply_frame(self):
         if not hasattr(self, "title_bar"):
             return
-        if self.isMaximized() or self.isFullScreen():
-            self.clearMask()
-        else:
-            self.setMask(rounded_mask(self.width(), self.height()))
+        framed = not (self.isMaximized() or self.isFullScreen())
+        inset = WINDOW_BORDER if framed else 0
+        bottom = WINDOW_RADIUS if framed else 0
+        layout = self.centralWidget().layout()
+        if layout.getContentsMargins() != (inset, inset, inset, bottom):
+            layout.setContentsMargins(inset, inset, inset, bottom)
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802
+        if not hasattr(self, "navigation_rail"):
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect())
+        framed = not (self.isMaximized() or self.isFullScreen())
+        if framed:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(rect, Qt.transparent)
+            painter.fillPath(rounded_outline(rect, WINDOW_RADIUS), QColor(C["window_border"]))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            rect = rect.adjusted(WINDOW_BORDER, WINDOW_BORDER, -WINDOW_BORDER, -WINDOW_BORDER)
+        radius = WINDOW_RADIUS - WINDOW_BORDER if framed else 0
+        surface = rounded_outline(rect, radius)
+        painter.fillPath(surface, QColor(C["canvas"]))
+        title_bottom = self.title_bar.geometry().bottom() + 1
+        painter.save()
+        painter.setClipRect(QRectF(0, 0, self.width(), title_bottom))
+        painter.fillPath(surface, QColor(C["card"]))
+        painter.restore()
+        rail_right = self.navigation_rail.width() + (WINDOW_BORDER if framed else 0)
+        painter.setClipRect(QRectF(0, title_bottom, rail_right, self.height() - title_bottom))
+        painter.fillPath(surface, QColor(C["paper_alt"]))
 
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
-        self._apply_mask()
-        edge = getattr(self, "_edge", None)
-        if edge is not None:
-            edge.setGeometry(self.centralWidget().rect())
-            edge.raise_()
+        self._apply_frame()
+        rail = getattr(self, "navigation_rail", None)
+        document = getattr(self, "document_page", None)
+        if rail is not None and document is not None:
+            compact = self.width() < 960
+            width = 174 if compact else 214
+            if rail.width() != width:
+                rail.setFixedWidth(width)
+                inset = 19 if compact else 30
+                document.widget().layout().setContentsMargins(inset, 15, inset - 1, 18)
         if hasattr(self, "notice"):
             self.notice.reposition()
 
     def showEvent(self, e):  # noqa: N802
         super().showEvent(e)
-        self._apply_mask()
+        self._enable_native_resize()
+        self._apply_frame()
         self.title_bar.sync_max_button()
         if not getattr(self, "_focused_initial_page", False):
             self._focused_initial_page = True
@@ -2198,22 +2288,34 @@ class MainWindow(QMainWindow):
     def _on_window_state(self):
         if hasattr(self, "title_bar"):
             self.title_bar.sync_max_button()
-        self._apply_mask()
+        self._apply_frame()
+
+    def _enable_native_resize(self):
+        if sys.platform != "win32":
+            return
+        # Qt removes the sizing frame from frameless windows. Restore its
+        # resize behavior while WM_NCCALCSIZE keeps the whole surface self-drawn.
+        user32 = ctypes.windll.user32
+        hwnd = wintypes.HWND(int(self.winId()))
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        if not style & WS_THICKFRAME:
+            user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_THICKFRAME)
+            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_RECALCULATE_FRAME)
 
     def _hit_border(self, pos: QPoint) -> int:
         """鼠标在窗口边缘时返回 Win32 命中码，交给系统处理缩放。"""
         w, h = self.width(), self.height()
         x, y = pos.x(), pos.y()
-        edge = RESIZE_BORDER
-        left, right = x <= edge, x >= w - edge
-        top, bottom = y <= edge, y >= h - edge
-        if top and left:
+        edge, corner = RESIZE_BORDER, RESIZE_CORNER
+        left, right = x < edge, x >= w - edge
+        top, bottom = y < edge, y >= h - edge
+        if (top and x < corner) or (left and y < corner):
             return HTTOPLEFT
-        if top and right:
+        if (top and x >= w - corner) or (right and y < corner):
             return HTTOPRIGHT
-        if bottom and left:
+        if (bottom and x < corner) or (left and y >= h - corner):
             return HTBOTTOMLEFT
-        if bottom and right:
+        if (bottom and x >= w - corner) or (right and y >= h - corner):
             return HTBOTTOMRIGHT
         if left:
             return HTLEFT
@@ -2232,12 +2334,20 @@ class MainWindow(QMainWindow):
             msg = wintypes.MSG.from_address(int(message))
         except Exception:  # noqa: BLE001
             return super().nativeEvent(eventType, message)
-        if msg.message == WM_NCHITTEST and not self.isMaximized():
-            pos = self.mapFromGlobal(QCursor.pos())
-            if 0 <= pos.x() < self.width() and 0 <= pos.y() < self.height():
-                hit = self._hit_border(pos)
-                if hit:
-                    return True, hit
+        if msg.message == WM_NCCALCSIZE:
+            return True, 0
+        if msg.message == WM_NCHITTEST and not (self.isMaximized() or self.isFullScreen()):
+            screen = wintypes.POINT(
+                ctypes.c_short(msg.lParam & 0xffff).value,
+                ctypes.c_short((msg.lParam >> 16) & 0xffff).value,
+            )
+            if ctypes.windll.user32.ScreenToClient(wintypes.HWND(msg.hWnd), ctypes.byref(screen)):
+                scale = self.devicePixelRatioF()
+                pos = QPoint(int(screen.x // scale), int(screen.y // scale))
+                if self.rect().contains(pos):
+                    hit = self._hit_border(pos)
+                    if hit:
+                        return True, hit
         return super().nativeEvent(eventType, message)
 
 

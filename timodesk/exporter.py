@@ -10,6 +10,9 @@ import tempfile
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote, unquote
+
+from PyQt5.QtCore import QLockFile
 
 from .store import Library, Note, TYPE_CODE, TYPE_LABELS, note_fingerprint, now_iso
 from .transfer import copy_attachment, digest_index, file_digest, rewrite_links, rewrite_note, stream_digest
@@ -17,6 +20,12 @@ from .transfer import copy_attachment, digest_index, file_digest, rewrite_links,
 ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]')
 STATE_DIR = {"active": "active", "archived": "archived", "trash": "trash"}
 TYPE_FILE = {"note": "笔记", "article": "标题", "gallery": "图库", "link": "链接", "date": "日子", "account": "账号"}
+MARKDOWN_EXPORT_LOCK = ".hanlin-markdown-export.lock"
+LOCAL_ATTACHMENT_LINK = re.compile(
+    r"""\]\((?:<(?:\.\./)*attachments/(?P<angle>[^<>\r\n]+)>"""
+    r"""|(?:\.\./)*attachments/(?P<bare>(?:[^()<>\r\n]|\([^()\r\n]*\))+?))"""
+    r"""(?P<title>[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)"""
+)
 
 
 def short_id(s: str) -> str:
@@ -29,6 +38,60 @@ def safe_name(s: str, fallback: str = "未命名") -> str:
     s = ILLEGAL.sub("_", (s or "").strip())
     s = s.strip(" .")
     return s[:60] or fallback
+
+
+def check_export_destination(lib: Library, path: Path) -> None:
+    """Keep exports away from active library files, including through directory aliases."""
+    path = Path(os.path.abspath(path))
+    targets = {path, path.parent.resolve() / path.name, path.resolve()}
+    folders = (lib.notes_dir, lib.attachments_dir, lib.history.dir, lib.root / "backup")
+    managed_dirs = {location for folder in folders for location in (folder.absolute(), folder.resolve())}
+    managed_files = (lib.json_path, lib.root / "settings.json")
+    protected = {location for file in managed_files for location in (file.absolute(), file.resolve())}
+    if targets & protected or any(
+        target.name.casefold() == MARKDOWN_EXPORT_LOCK or
+        any(target.is_relative_to(folder) for folder in managed_dirs)
+        for target in targets
+    ):
+        raise OSError("请选择资料库管理目录之外的导出位置，以免覆盖笔记或附件。")
+
+
+@contextmanager
+def _markdown_export(folder: Path):
+    # Single-note and whole-library exports can share one attachments folder.
+    # Keep validation, publication and rollback under the same directory lock.
+    lock = QLockFile(str(folder.resolve() / MARKDOWN_EXPORT_LOCK))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        if lock.error() == QLockFile.LockFailedError:
+            raise OSError("此文件夹正在导出笔记，请稍后重试。")
+        raise OSError("无法在所选文件夹写入导出文件。")
+    created = []
+    try:
+        yield created
+    except BaseException:
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        lock.unlock()
+
+
+@contextmanager
+def export_output(out: Path):
+    """Publish a finished export by replacing the chosen path once."""
+    with tempfile.NamedTemporaryFile(dir=out.parent, suffix=out.suffix, delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        yield temp
+        os.replace(temp, out)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _write_markdown(out: Path, text: str) -> None:
+    with export_output(out) as temp:
+        temp.write_text(text, encoding="utf-8")
 
 
 def md_rel_to_export(text: str) -> str:
@@ -106,9 +169,7 @@ def _export_notes(lib: Library, aliases: dict[str, str], *, dedupe=True, include
 
 @contextmanager
 def _checked_zip(out: Path, attachment_hashes: dict[str, str]):
-    with tempfile.NamedTemporaryFile(dir=out.parent, suffix=".zip", delete=False) as handle:
-        temp = Path(handle.name)
-    try:
+    with export_output(out) as temp:
         with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as archive:
             yield archive
         with zipfile.ZipFile(temp) as archive:
@@ -118,9 +179,6 @@ def _checked_zip(out: Path, attachment_hashes: dict[str, str]):
                 with archive.open(f"attachments/{name}") as attachment:
                     if stream_digest(attachment) != expected:
                         raise OSError(f"导出时附件发生变化：{name}")
-        os.replace(temp, out)
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def export_zip(lib: Library, out: str | Path, *, dedupe: bool = True) -> tuple[Path, dict]:
@@ -128,6 +186,7 @@ def export_zip(lib: Library, out: str | Path, *, dedupe: bool = True) -> tuple[P
     out = Path(out)
     if out.suffix.lower() != ".zip":
         out = out.with_suffix(".zip")
+    check_export_destination(lib, out)
     aliases = {}
     attachment_hashes = {}
     att_dir = lib.attachments_dir
@@ -324,6 +383,58 @@ def export_zip(lib: Library, out: str | Path, *, dedupe: bool = True) -> tuple[P
     return out, counts
 
 
+def export_markdown_note(lib: Library, note: Note, out: str | Path) -> dict:
+    """Write one Markdown file and reuse or copy its referenced local attachments."""
+    out = Path(out)
+    check_export_destination(lib, out)
+    att_dir = out.parent / "attachments"
+    counts = {"attachments": 0, "reused": 0, "missing": 0}
+    aliases: dict[str, str | None] = {}
+    index = None
+
+    with _markdown_export(out.parent) as created:
+        def local_link(match: re.Match) -> str:
+            nonlocal index
+            name = match["angle"] or match["bare"]
+            if name not in aliases:
+                names = [part for part in dict.fromkeys((name, unquote(name)))
+                         if part not in (".", "..") and not ILLEGAL.search(part) and "\0" not in part]
+                source = None
+                for candidate in names:
+                    file = lib.attachment_path(candidate)
+                    if file.is_file() and not file.is_symlink():
+                        source = file
+                        break
+                if source is None:
+                    counts["missing"] += 1
+                    aliases[name] = None
+                    if names:
+                        missing = att_dir / names[-1]
+                        if missing.exists() or missing.is_symlink():
+                            raise OSError(f"原笔记缺少「{name}」，导出文件夹里已有同名文件。请选择其他导出位置。")
+                        aliases[name] = quote(missing.name, safe="")
+                else:
+                    if index is None:
+                        check_export_destination(lib, att_dir)
+                        if att_dir.is_symlink():
+                            raise OSError("导出目录中的 attachments 不能是链接")
+                        att_dir.mkdir(exist_ok=True)
+                        index = digest_index(att_dir)
+                    canonical, added = copy_attachment(source, att_dir, index)
+                    aliases[name] = quote(canonical, safe="")
+                    if added:
+                        created.append(att_dir / canonical)
+                    counts["attachments" if added else "reused"] += 1
+            alias = aliases[name]
+            if alias is None:
+                return match.group()
+            return f"](attachments/{alias}{match['title'] or ''})"
+
+        text = note_markdown(note, lib.content(note.id))
+        _write_markdown(out, LOCAL_ATTACHMENT_LINK.sub(local_link, text))
+    return counts
+
+
 # ---------------------------------------------------------------- Markdown 目录
 def _md_body(n: Note, content: str) -> str:
     """把一条笔记摊平成纯 Markdown（图片用 ../attachments/ 相对路径）。"""
@@ -373,18 +484,15 @@ def _md_body(n: Note, content: str) -> str:
 
 def export_markdown_tree(lib: Library, out: str | Path, progress=None) -> dict:
     """把整个库导出成「主题/笔记.md + attachments/」的普通 Markdown 目录。"""
-    created = []
-    try:
-        return _export_markdown_tree(lib, Path(out), progress, created)
-    except BaseException:
-        for path in reversed(created):
-            path.unlink(missing_ok=True)
-        raise
+    out = Path(out)
+    check_export_destination(lib, out)
+    check_export_destination(lib, out / "attachments")
+    out.mkdir(parents=True, exist_ok=True)
+    with _markdown_export(out) as created:
+        return _export_markdown_tree(lib, out, progress, created)
 
 
 def _export_markdown_tree(lib: Library, out: Path, progress, created) -> dict:
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
     att_dir = out / "attachments"
     if att_dir.is_symlink():
         raise OSError("导出目录中的 attachments 不能是链接")
@@ -403,6 +511,7 @@ def _export_markdown_tree(lib: Library, out: Path, progress, created) -> dict:
             cand, i = f"{name}-{i}", i + 1
         used_dirs.add(cand.lower())
         d = out / cand
+        check_export_destination(lib, d)
         if d.is_symlink():
             raise OSError(f"导出主题目录不能是链接：{d.name}")
         d.mkdir(exist_ok=True)
@@ -416,6 +525,7 @@ def _export_markdown_tree(lib: Library, out: Path, progress, created) -> dict:
         d = dir_of.get(n.topic_id)
         if d is None:
             d = out / "（未分类）"
+            check_export_destination(lib, d)
             if d.is_symlink():
                 raise OSError("未分类目录不能是链接")
             d.mkdir(exist_ok=True)
@@ -488,11 +598,5 @@ def _export_markdown_tree(lib: Library, out: Path, progress, created) -> dict:
         suffix = "" if number == 1 else f"-{number}"
         target = out / f"HanLin-Export{suffix}.md"
         number += 1
-    with tempfile.NamedTemporaryFile(dir=out, suffix=".md", delete=False) as handle:
-        temp = Path(handle.name)
-    try:
-        temp.write_text(readme, encoding="utf-8")
-        os.replace(temp, target)
-    finally:
-        temp.unlink(missing_ok=True)
+    _write_markdown(target, readme)
     return counts

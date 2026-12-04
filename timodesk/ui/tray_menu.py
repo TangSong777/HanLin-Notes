@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from ctypes import wintypes
 
-from PyQt5.QtCore import QByteArray, QEasingCurve, QLineF, QPropertyAnimation, QRectF, Qt
+from PyQt5.QtCore import QByteArray, QEasingCurve, QLineF, QPropertyAnimation, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen
 from PyQt5.QtSvg import QSvgRenderer
-from PyQt5.QtWidgets import QMenu
+from PyQt5.QtWidgets import QApplication, QMenu
 
 from .motion import enabled as motion_enabled
 from .theme import C, is_dark
@@ -15,6 +16,22 @@ from .theme import C, is_dark
 _OUTER_RADIUS = 8
 _ITEM_RADIUS = 5
 _BORDER_WIDTH = 1
+_MOUSE_PRESSES = (0x0201, 0x0204, 0x0207, 0x020B)
+
+if sys.platform == "win32":
+    _user32 = ctypes.WinDLL("user32")
+    _kernel32 = ctypes.WinDLL("kernel32")
+    _MouseHook = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    _kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
+    _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    _user32.SetWindowsHookExW.argtypes = (ctypes.c_int, _MouseHook, wintypes.HMODULE, wintypes.DWORD)
+    _user32.SetWindowsHookExW.restype = wintypes.HANDLE
+    _user32.UnhookWindowsHookEx.argtypes = (wintypes.HANDLE,)
+    _user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    _user32.CallNextHookEx.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    _user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    _user32.WindowFromPhysicalPoint.argtypes = (wintypes.POINT,)
+    _user32.WindowFromPhysicalPoint.restype = wintypes.HWND
 
 # Coordinates and strokes match Ui.GlyphGeometry in HanLin-ToDo.
 _PATHS = {
@@ -52,12 +69,17 @@ class TrayMenu(QMenu):
         self.setObjectName("HanLinTrayMenu")
         self.setFont(QFont("Microsoft YaHei UI", 9))
         self.setCursor(Qt.ArrowCursor)
+        # Qt anchors a right-to-left tray popup on the cursor's left.
+        # The custom painter still places the icons and labels from the left.
+        self.setLayoutDirection(Qt.RightToLeft)
+        # Windows requires a frameless popup for per-pixel alpha.
+        self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setToolTipsVisible(False)
         self.setStyleSheet("""
             QMenu#HanLinTrayMenu { background: transparent; border: 0; padding: 4px 3px;
                                   font: 9pt 'Microsoft YaHei UI'; }
-            QMenu#HanLinTrayMenu::item { padding: 2px 9px 3px 27px; min-height: 16px; }
+            QMenu#HanLinTrayMenu::item { padding: 2px 9px 2px 33px; min-height: 16px; }
             QMenu#HanLinTrayMenu::separator { height: 7px; margin: 0; }
         """)
         self.fade = QPropertyAnimation(self, b"windowOpacity", self)
@@ -68,6 +90,9 @@ class TrayMenu(QMenu):
         self.pressed = None
         self.high_contrast = False
         self.icons = {}
+        self._mouse_hook = None
+        self._popup_hwnd = None
+        self._mouse_callback = _MouseHook(self._outside_press) if sys.platform == "win32" else None
 
     def showEvent(self, event):  # noqa: N802
         self.high_contrast = _high_contrast()
@@ -77,8 +102,30 @@ class TrayMenu(QMenu):
             self.setWindowOpacity(0.85)
             self.fade.start()
         super().showEvent(event)
+        if self._mouse_callback is not None:
+            self._popup_hwnd = int(self.winId())
+            self._mouse_hook = _user32.SetWindowsHookExW(
+                14, self._mouse_callback, _kernel32.GetModuleHandleW(None), 0)  # WH_MOUSE_LL
+            QTimer.singleShot(0, self._activate_popup)
+
+    def _activate_popup(self):
+        if self.isVisible() and QApplication.activePopupWidget() is self:
+            self.activateWindow()
+
+    def _outside_press(self, code, message, data):
+        if code == 0 and message in _MOUSE_PRESSES and data and self._mouse_hook:
+            # MSLLHOOKSTRUCT starts with a POINT in physical screen pixels.
+            point = wintypes.POINT.from_address(data)
+            if _user32.WindowFromPhysicalPoint(point) != self._popup_hwnd:
+                # Finish closing the Qt popup before Explorer receives this press.
+                self.close()
+        return _user32.CallNextHookEx(None, code, message, data)
 
     def hideEvent(self, event):  # noqa: N802
+        if self._mouse_hook:
+            _user32.UnhookWindowsHookEx(self._mouse_hook)
+            self._mouse_hook = None
+        self._popup_hwnd = None
         self.fade.stop()
         self.setWindowOpacity(1.0)
         self.pressed = None
@@ -148,6 +195,6 @@ class TrayMenu(QMenu):
             if selected and self.high_contrast:
                 text_color = icon_color = _system_color(14)
             if name in _PATHS:
-                self._icon(name, icon_color).render(painter, QRectF(rect.left() + 7, rect.center().y() - 7, 14, 14))
+                self._icon(name, icon_color).render(painter, QRectF(rect.left() + 3, rect.center().y() - 7, 14, 14))
             painter.setPen(text_color)
-            painter.drawText(rect.adjusted(27, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft, action.text())
+            painter.drawText(rect.adjusted(33, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft, action.text())

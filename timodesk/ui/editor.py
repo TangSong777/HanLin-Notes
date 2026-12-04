@@ -9,11 +9,16 @@
 """
 from __future__ import annotations
 
+import html
 import os
 import shutil
+from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 
 from PyQt5.QtCore import (
+    QEvent,
+    QRectF,
     QSize,
     Qt,
     QTimer,
@@ -24,7 +29,9 @@ from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
     QImage,
+    QIcon,
     QKeySequence,
+    QPainter,
     QPixmap,
     QTextCharFormat,
     QTextCursor,
@@ -33,7 +40,6 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -61,7 +67,8 @@ from PyQt5.QtWidgets import (
 from ..render import TASK_RE, render
 from ..store import date_countdown, TYPE_LABELS, Library, Note
 from .dialogs import error as dlg_error
-from .theme import C, NOTE_COLORS, READING_SIZE, color_icon, reading_font
+from .theme import C, ChoiceBox, NOTE_COLORS, READING_SIZE, color_icon, reading_font
+from .thumbnails import file_revision, rounded_thumbnail
 from .motion import FAST, SmoothWheel, fade_in
 from .visuals import glyph
 from .widgets import AutoFadeScrollBar, human_time
@@ -192,8 +199,29 @@ class MarkdownEdit(QPlainTextEdit):
         super().dropEvent(e)
 
 
+class _ImageCanvas(QLabel):
+    def __init__(self):
+        super().__init__()
+        self.image = QPixmap()
+        self.setAlignment(Qt.AlignCenter)
+
+    def paintEvent(self, event):  # noqa: N802
+        if self.image.isNull():
+            super().paintEvent(event)
+            return
+        visible = QRectF(event.rect())
+        sx = self.image.width() / self.width()
+        sy = self.image.height() / self.height()
+        source = QRectF(visible.x() * sx, visible.y() * sy, visible.width() * sx, visible.height() * sy)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.drawPixmap(visible, self.image, source)
+
+
 class ImageViewer(QDialog):
     """双击图片后的大图查看。"""
+
+    IMAGE_CACHE_BYTES = 96 * 1024 * 1024
 
     def __init__(self, paths: list[str], start: int, parent=None):
         super().__init__(parent)
@@ -204,14 +232,16 @@ class ImageViewer(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self._pm = QPixmap()
+        self._images = OrderedDict()
         self.zoom = 0.0  # 0 = 适应窗口，其它值是相对原始尺寸的倍数
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(False)
         self.scroll.setAlignment(Qt.AlignCenter)
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.viewport().setAutoFillBackground(False)
-        self.label = QLabel()
-        self.label.setAlignment(Qt.AlignCenter)
+        self.label = _ImageCanvas()
+        self.label.installEventFilter(self)
+        self.scroll.viewport().installEventFilter(self)
         self.scroll.setWidget(self.label)
         lay.addWidget(self.scroll, 1)
         bar = QHBoxLayout()
@@ -240,54 +270,84 @@ class ImageViewer(QDialog):
     def _render(self):
         if not self.paths:
             return
-        self._pm = QPixmap(self.paths[self.idx])
+        self._pm = self._source_image(Path(self.paths[self.idx]))
+        self.label.image = self._pm
         if self._pm.isNull():
-            self.label.setPixmap(QPixmap())
             self.label.setText("图片无法读取")
+            self.label.adjustSize()
         else:
             self.label.setText("")
             self._apply_zoom()
+        self._update_counter()
+
+    def _source_image(self, path: Path) -> QPixmap:
+        entry = self._images.pop(path, None)
+        try:
+            version = file_revision(path)
+        except OSError:
+            return QPixmap()
+        if entry is not None and entry[0] == version:
+            self._images[path] = entry
+            return entry[1]
+        image = QPixmap(str(path))
+        cost = image.width() * image.height() * 4
+        if 0 < cost <= self.IMAGE_CACHE_BYTES:
+            self._images[path] = (version, image, cost)
+            while len(self._images) > 2 or sum(item[2] for item in self._images.values()) > self.IMAGE_CACHE_BYTES:
+                self._images.popitem(last=False)
+        return image
+
+    def _update_counter(self):
         pct = "" if self.zoom <= 0 else f" · {int(self.zoom * 100)}%"
         self.counter.setText(f"{self.idx + 1} / {len(self.paths)}{pct} · 滚轮缩放")
+
+    def _fit_scale(self):
+        box = self.scroll.viewport().size()
+        return min(1.0, max(80, box.width() - 8) / self._pm.width(),
+                   max(80, box.height() - 8) / self._pm.height())
 
     def _apply_zoom(self):
         if self._pm.isNull():
             return
-        if self.zoom <= 0:
-            box = self.scroll.viewport().size()
-            box.setWidth(max(80, box.width() - 8))
-            box.setHeight(max(80, box.height() - 8))
-            if self._pm.width() > box.width() or self._pm.height() > box.height():
-                pm = self._pm.scaled(box, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            else:
-                pm = self._pm
-        else:
-            w = max(20, int(self._pm.width() * self.zoom))
-            h = max(20, int(self._pm.height() * self.zoom))
-            pm = self._pm.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self.label.setPixmap(pm)
-        self.label.resize(pm.size())
+        scale = self.zoom or self._fit_scale()
+        self.label.resize(max(1, int(self._pm.width() * scale)), max(1, int(self._pm.height() * scale)))
+        self.label.update()
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        kind = event.type()
+        viewport = self.scroll.viewport()
+        if watched is viewport and kind == QEvent.Resize and self.zoom <= 0:
+            self._apply_zoom()
+        elif watched in (self.label, viewport) and kind == QEvent.Wheel:
+            self.wheelEvent(event)
+            return event.isAccepted()
+        return super().eventFilter(watched, event)
 
     def wheelEvent(self, e):  # noqa: N802
-        if self._pm.isNull():
+        delta = e.angleDelta().y() or e.pixelDelta().y()
+        if self._pm.isNull() or not delta:
+            e.ignore()
             return
-        cur = self.zoom if self.zoom > 0 else 1.0
-        step = 1.25 if e.angleDelta().y() > 0 else 0.8
-        self.zoom = max(0.1, min(8.0, cur * step))
+        cursor = e.globalPos()
+        before = self.label.mapFromGlobal(cursor)
+        x = min(1.0, max(0.0, before.x() / self.label.width()))
+        y = min(1.0, max(0.0, before.y() / self.label.height()))
+        fit = self._fit_scale()
+        cur = self.zoom or fit
+        self.zoom = max(min(0.1, fit), min(8.0, cur * 1.25 ** (delta / 120)))
         self._apply_zoom()
-        pct = "" if self.zoom <= 0 else f" · {int(self.zoom * 100)}%"
-        self.counter.setText(f"{self.idx + 1} / {len(self.paths)}{pct} · 滚轮缩放")
+        after = self.label.mapFromGlobal(cursor)
+        horizontal = self.scroll.horizontalScrollBar()
+        vertical = self.scroll.verticalScrollBar()
+        horizontal.setValue(horizontal.value() + round(x * self.label.width() - after.x()))
+        vertical.setValue(vertical.value() + round(y * self.label.height() - after.y()))
+        self._update_counter()
+        e.accept()
 
     def mouseDoubleClickEvent(self, e):  # noqa: N802
         self.zoom = 0.0 if self.zoom > 0 else 1.0
         self._apply_zoom()
-        pct = "" if self.zoom <= 0 else f" · {int(self.zoom * 100)}%"
-        self.counter.setText(f"{self.idx + 1} / {len(self.paths)}{pct} · 滚轮缩放")
-
-    def resizeEvent(self, e):  # noqa: N802
-        super().resizeEvent(e)
-        if self.zoom <= 0:
-            self._apply_zoom()
+        self._update_counter()
 
     def keyPressEvent(self, e):  # noqa: N802
         if e.key() == Qt.Key_Left:
@@ -313,6 +373,7 @@ class NoteEditor(QWidget):
         self._loading = False
         self._dirty = False
         self._mode = "split"
+        self._preview_stale = False
         self.setObjectName("NotePaper")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self._build_ui()
@@ -323,8 +384,6 @@ class NoteEditor(QWidget):
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(280)
         self._preview_timer.timeout.connect(self._refresh_preview)
-        # 预览是否落后于正文（不可见时跳过渲染，切回来再补）
-        self._preview_stale = True
 
     # ================= 文档 =================
     def _build_ui(self):
@@ -766,7 +825,7 @@ class NoteEditor(QWidget):
         sections.setSpacing(12)
         date_card, form = self._field_card("日期设置")
         recurrence = QHBoxLayout()
-        self.date_type = QComboBox()
+        self.date_type = ChoiceBox()
         self.date_type.addItems(["固定日期", "每年重复"])
         self.date_type.currentIndexChanged.connect(self._on_date_changed)
         recurrence.addWidget(self.date_type, 1)
@@ -810,6 +869,8 @@ class NoteEditor(QWidget):
         self.lib = lib
 
     def set_note(self, note: Note | None, focus: bool = True):
+        previous_id = self.note.id if self.note else None
+        self._preview_timer.stop()
         self.note = note
         self._loading = True
         if note is None:
@@ -850,7 +911,7 @@ class NoteEditor(QWidget):
             self.edit.blockSignals(True)
             self.edit.setPlainText(content)
             self.edit.blockSignals(False)
-            self._refresh_preview()
+            self._refresh_preview(reset_scroll=note.id != previous_id)
         elif note.type == "gallery":
             self.gallery_desc.blockSignals(True)
             self.gallery_desc.setPlainText(content)
@@ -972,10 +1033,9 @@ class NoteEditor(QWidget):
         self._emit()
         if self.note and self.note.type == "note":
             self._update_meta_labels()
+        self._preview_stale = True
         if self.preview.isVisible():
             self._preview_timer.start()
-        else:
-            self._preview_stale = True
 
     def _on_desc_changed(self):
         self._emit()
@@ -1102,12 +1162,15 @@ class NoteEditor(QWidget):
         for rel in self.note.images:
             p = self.lib.attachment_abspath(rel)
             item = QListWidgetItem()
-            if p and p.exists():
-                pm = QPixmap(str(p))
-                if not pm.isNull():
-                    item.setIcon(_thumb(pm, 200))
-            else:
+            try:
+                version = file_revision(p)
+            except OSError:
                 item.setText("图片缺失")
+            else:
+                try:
+                    item.setIcon(_wall_thumbnail(p, version))
+                except ValueError:
+                    item.setText("无法读取图片")
             item.setData(Qt.UserRole, str(p))
             item.setToolTip(Path(rel).name)
             self.wall.addItem(item)
@@ -1282,13 +1345,37 @@ class NoteEditor(QWidget):
         c.endEditBlock()
         e.setFocus()
 
-    def _insert_link(self):
-        from PyQt5.QtWidgets import QInputDialog
+    @staticmethod
+    def _link_destination(value: str) -> str | None:
+        url = QUrl.fromUserInput(value)
+        scheme = url.scheme()
+        if not url.isValid() or scheme not in ("http", "https", "mailto"):
+            return None
+        if scheme in ("http", "https") and not url.host():
+            return None
+        if scheme == "mailto" and not url.path():
+            return None
+        if scheme == "http" and not value.lower().startswith("http://"):
+            url.setScheme("https")
+        return bytes(url.toEncoded()).decode("ascii")
 
-        url, ok = QInputDialog.getText(self, "插入链接", "链接地址：")
-        if ok and url.strip():
-            c = self.edit.textCursor()
-            c.insertText(f"[{c.selectedText() or url.strip()}]({url.strip()})")
+    def _insert_link(self):
+        if self.note is None or self.note.state == "trash" or self.edit.isReadOnly():
+            return
+        from .dialogs import InputDialog
+
+        cursor = self.edit.textCursor()
+        dialog = InputDialog(
+            self, "插入链接", "链接地址", placeholder="https://example.com",
+            normalize=self._link_destination, invalid_message="请输入网页链接或 mailto 邮件地址。",
+        )
+        if dialog.exec_() == QDialog.Accepted and dialog.value:
+            label = " ".join(cursor.selectedText().splitlines()) or dialog.edit.text().strip()
+            label = html.escape(label, quote=False)
+            for mark in ("\\", "[", "]", "`", "*", "_"):
+                label = label.replace(mark, "\\" + mark)
+            cursor.insertText(f"[{label}](<{dialog.value}>)")
+            self.edit.setTextCursor(cursor)
             self.edit.setFocus()
 
     def _open_url(self):
@@ -1382,12 +1469,16 @@ class NoteEditor(QWidget):
         self._emit()
         self._refresh_preview()
 
-    def _refresh_preview(self):
-        if not self.note:
+    def _refresh_preview(self, *, reset_scroll: bool = False):
+        self._preview_timer.stop()
+        if not self.note or self.note.type not in ("note", "article"):
             return
+        scroll = self.preview.verticalScrollBar()
+        position = 0 if reset_scroll else scroll.value()
         self.preview.setHtml(render(self.edit.toPlainText(), self.lib.root, "开始写点什么……"))
         self._preview_stale = False
         self._paint_highlight()
+        scroll.setValue(position)
         self._update_meta_labels()
 
     def _paint_highlight(self):
@@ -1434,11 +1525,12 @@ class NoteEditor(QWidget):
         self.format_tools.setVisible(mode != "preview")
         if mode == "preview":
             self.find_bar.hide()
-            self._refresh_preview()
         elif mode == "split" and previous != mode:
             self.splitter.setSizes([1, 1])
-            if self._preview_stale:
-                self._refresh_preview()
+        if mode == "edit":
+            self._preview_timer.stop()
+        elif self._preview_stale:
+            self._refresh_preview()
         if focus:
             if previous == "edit" and mode != "edit":
                 fade_in(self.preview_panel, FAST, 0.72)
@@ -1474,18 +1566,7 @@ class NoteEditor(QWidget):
         self.save_state.setText("已保存")
 
 
-def _thumb(pm: QPixmap, size: int):
-    from PyQt5.QtGui import QIcon, QPainter, QPainterPath
-
-    scaled = pm.scaled(size - 2, size - 2, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-    out = QPixmap(size, size)
-    out.fill(Qt.transparent)
-    p = QPainter(out)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setRenderHint(QPainter.SmoothPixmapTransform)
-    path = QPainterPath()
-    path.addRoundedRect(1, 1, size - 2, size - 2, 9, 9)
-    p.setClipPath(path)
-    p.drawPixmap((size - scaled.width()) // 2, (size - scaled.height()) // 2, scaled)
-    p.end()
-    return QIcon(out)
+@lru_cache(maxsize=128)
+def _wall_thumbnail(path: Path, version: tuple[int, int, int, int]):
+    """Cache finished icons by file revision."""
+    return QIcon(rounded_thumbnail(path, 200, 9, inset=1))

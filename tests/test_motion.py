@@ -23,6 +23,23 @@ def check(name, cond):
 check("时长从小到大", motion.FAST < motion.BASE < motion.SLOW)
 check("enabled 返回布尔", isinstance(motion.enabled(), bool))
 
+if sys.platform == "win32":
+    import ctypes
+    from ctypes.wintypes import BOOL
+    from unittest.mock import patch
+
+    def system_setting(action, _, output, __):
+        ctypes.cast(output, ctypes.POINTER(BOOL))[0] = settings[action]
+        return True
+
+    settings = {0x1042: True, 0x103E: True}
+    with patch.object(ctypes.windll.user32, "SystemParametersInfoW", system_setting):
+        check("Windows 同时开启动画和视觉效果时启用动效", motion.enabled())
+        settings[0x103E] = False
+        check("关闭视觉效果时停用动效", not motion.enabled())
+        settings.update({0x1042: False, 0x103E: True})
+        check("关闭动画时停用动效", not motion.enabled())
+
 c = motion.mix("#000000", "#ffffff", 0.0)
 check("混色 t=0 返回起点", (c.red(), c.green(), c.blue()) == (0, 0, 0))
 c = motion.mix("#000000", "#ffffff", 1.0)

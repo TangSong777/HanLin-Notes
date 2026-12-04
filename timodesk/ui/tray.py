@@ -74,7 +74,7 @@ class TrayIcon(QSystemTrayIcon):
 
     def toggle_window(self):
         if self.window.isVisible() and not self.window.isMinimized():
-            self.window.showMinimized()
+            self.window.hide()
         else:
             self.show_window()
 
@@ -117,14 +117,9 @@ class TrayIcon(QSystemTrayIcon):
                 w._toast("后台同步正在运行，请完成后再退出。")
                 return
             w._quitting = True
-            if getattr(w, "autosync", None) is not None:
-                w.autosync.stop()
-            try:
-                w.save_now()
-                w._save_geometry()
-                w._save_view()
-                w.lib.save()
-            except Exception:  # noqa: BLE001
-                pass
+            if not w.close():
+                w._quitting = False
+                self.show_window()
+                return
         self.hide()
         QApplication.quit()

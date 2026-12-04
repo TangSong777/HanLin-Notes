@@ -10,7 +10,7 @@ import time
 sys.path.insert(0, ".")
 from PyQt5.QtWidgets import QApplication
 
-from timodesk.store import Library
+from timodesk.store import Library, compare_zh
 from timodesk.ui.main_window import MainWindow
 from timodesk.ui.theme import app_qss
 
@@ -49,6 +49,9 @@ def titles():
         nid = win.note_list.item(i).data(256)
         out.append(lib.notes[nid].display_title(lib.content(nid)))
     return out
+
+
+check("带表情符号的标题继续比较后面的汉字", compare_zh("😀甲甲", "😀甲乙") < 0)
 
 
 # ---- 全部笔记：固定按时间 ----

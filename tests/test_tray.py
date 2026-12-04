@@ -1,8 +1,8 @@
-"""验证托盘行为：关闭后最小化、保持任务栏窗口，点托盘再唤出。"""
+"""验证关闭到托盘、最小化和唤回原窗口。"""
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QCoreApplication, QEvent, QTimer
 from PyQt5.QtWidgets import QApplication, QSystemTrayIcon
 
 from timodesk.store import Library
@@ -32,19 +32,29 @@ def step1():
     result["tray_available"] = QSystemTrayIcon.isSystemTrayAvailable()
     result["tray_visible"] = tray.isVisible()
     result["win_visible_before"] = win.isVisible()
+    win.showMinimized()
+    app.processEvents()
+    assert win.isVisible() and win.isMinimized()
+    tray.show_window()
+    win.showMaximized()
+    app.processEvents()
     win.close()
     app.processEvents()
 
 
 def step2():
-    result["win_minimized_after_close"] = win.isMinimized()
-    assert win.isVisible() and win.isMinimized()
+    result["win_hidden_after_close"] = not win.isVisible()
+    assert not win.isVisible() and not win.isMinimized()
     result["no_system_popup"] = not messages
     assert result["no_system_popup"]
     tray.show_window()
     app.processEvents()
     result["win_visible_after_tray"] = win.isVisible()
-    assert win.isVisible() and not win.isMinimized()
+    assert win.isVisible() and win.isMaximized()
+    tray.toggle_window()
+    assert not win.isVisible()
+    tray.toggle_window()
+    assert win.isVisible() and win.isMaximized()
     win.raise_()
     win.activateWindow()
     app.processEvents()
@@ -60,4 +70,11 @@ def step3():
 QTimer.singleShot(700, step1)
 QTimer.singleShot(1500, step2)
 QTimer.singleShot(2300, step3)
-sys.exit(app.exec_())
+exit_code = app.exec_()
+# Mirror the primary application's shutdown while QApplication is still alive.
+tray.detach()
+win.tray = None
+tray.deleteLater()
+win.deleteLater()
+QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+sys.exit(exit_code)

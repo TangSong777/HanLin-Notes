@@ -1,10 +1,11 @@
 """自绘对话框：消息、确认、进度。全部无边框，与主窗口风格一致。"""
 from __future__ import annotations
 
+from math import ceil
 from pathlib import Path
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QIcon, QTextCharFormat
+from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtGui import QIcon, QTextCharFormat, QTextOption
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -40,6 +41,9 @@ class MessageDialog(FramelessDialog):
     def __init__(self, parent, title: str, text: str, ok_text="好", cancel_text=None, *, danger=False):
         super().__init__(parent, title)
         self.ok = False
+        screen = parent.screen() if parent is not None else self.screen()
+        work = screen.availableGeometry().adjusted(8, 8, -8, -12)
+        self.setFixedWidth(min(480, work.width()))
 
         lay = QVBoxLayout(self.body)
         lay.setContentsMargins(28, 22, 28, 20)
@@ -52,28 +56,43 @@ class MessageDialog(FramelessDialog):
         symbol.setAlignment(Qt.AlignCenter)
         symbol.setPixmap(glyph("attention" if danger else "select", "danger" if danger else "accent_text").pixmap(20))
         message.addWidget(symbol, alignment=Qt.AlignTop)
-        lab = QLabel(text)
-        lab.setWordWrap(True)
-        lab.setTextFormat(Qt.PlainText)
-        lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        message.addWidget(lab, 1, Qt.AlignVCenter)
+        body = QTextBrowser()
+        body.setFrameShape(QFrame.NoFrame)
+        body.setStyleSheet("QTextBrowser { background: transparent; border: none; }")
+        body.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body.setFocusPolicy(Qt.ClickFocus)
+        body.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        body.setPlainText(text)
+        body.document().setDocumentMargin(0)
+        body.document().setTextWidth(max(1, self.width() - 110))
+        height = ceil(body.document().size().height()) + 2
+        body.setFixedHeight(max(38, min(260, work.height() - 156, height)))
+        message.addWidget(body, 1)
         lay.addLayout(message)
 
         row = QHBoxLayout()
         row.setSpacing(10)
         row.addStretch(1)
-        if cancel_text:
-            b = _button(cancel_text)
-            b.clicked.connect(self.reject)
-            row.addWidget(b)
+        cancel = _button(cancel_text) if cancel_text else None
+        if cancel is not None:
+            cancel.clicked.connect(self.reject)
+            row.addWidget(cancel)
         ok = _button(ok_text, "Danger" if danger else "Primary")
         ok.clicked.connect(self._accept)
-        ok.setDefault(True)
+        default = cancel if cancel is not None else ok
+        default.setDefault(True)
+        default.setFocus()
         row.addWidget(ok)
         lay.addLayout(row)
 
-        self.setMinimumWidth(420)
         self.adjustSize()
+        center = parent.frameGeometry().center() if parent is not None else work.center()
+        if parent is not None and not parent.isWindow():
+            center = parent.mapToGlobal(parent.rect().center())
+        self.move(QPoint(
+            max(work.left(), min(center.x() - self.width() // 2, work.right() + 1 - self.width())),
+            max(work.top(), min(center.y() - self.height() // 2, work.bottom() + 1 - self.height())),
+        ))
         self.add_edge()
 
     def _accept(self):
@@ -250,11 +269,13 @@ class ReminderDialog(FramelessDialog):
 
 
 class InputDialog(FramelessDialog):
-    """自绘的单行输入框，用于新建/重命名主题。"""
+    """自绘的单行输入框。"""
 
-    def __init__(self, parent, title: str, label: str, text: str = "", placeholder: str = ""):
+    def __init__(self, parent, title: str, label: str, text: str = "", placeholder: str = "",
+                 *, normalize=None, invalid_message: str = ""):
         super().__init__(parent, title)
         self.value = None
+        self._normalize = normalize
         lay = QVBoxLayout(self.body)
         lay.setContentsMargins(24, 18, 24, 18)
         lay.setSpacing(10)
@@ -263,18 +284,29 @@ class InputDialog(FramelessDialog):
         lay.addWidget(lab)
 
         self.edit = QLineEdit()
+        lab.setBuddy(self.edit)
+        self.edit.setAccessibleName(label)
         self.edit.setText(text)
         self.edit.selectAll()
         if placeholder:
             self.edit.setPlaceholderText(placeholder)
         self.edit.returnPressed.connect(self._ok)
         lay.addWidget(self.edit)
+        self._error = QLabel(invalid_message, objectName="SeriesSettingsError")
+        self._error.setWordWrap(True)
+        self._error.hide()
+        lay.addWidget(self._error)
+        self.edit.textChanged.connect(self._error.hide)
 
         row = QHBoxLayout()
+        row.setSpacing(8)
         row.addStretch(1)
-        b_cancel = QPushButton("取消", objectName="Plain")
+        b_cancel = _button("取消")
+        b_cancel.setMinimumWidth(84)
+        b_cancel.setAutoDefault(False)
         b_cancel.clicked.connect(self.reject)
-        b_ok = QPushButton("确定", objectName="Primary")
+        b_ok = _button("确定", "Primary")
+        b_ok.setMinimumWidth(84)
         b_ok.setDefault(True)
         b_ok.clicked.connect(self._ok)
         row.addWidget(b_cancel)
@@ -290,6 +322,13 @@ class InputDialog(FramelessDialog):
         text = self.edit.text().strip()
         if not text:
             return
+        if self._normalize is not None:
+            text = self._normalize(text)
+            if text is None:
+                self._error.show()
+                self.adjustSize()
+                self.edit.setFocus()
+                return
         self.value = text
         self.accept()
 
@@ -412,12 +451,14 @@ class BackupDialog(FramelessDialog):
 class SettingsDialog(FramelessDialog):
     """系列设置。字段留在对话框内，保存时一起写入。"""
 
+    RADIUS = 10
+
     def __init__(self, parent, settings, theme_mode: str, sort_mode: str, section_index=0):
         super().__init__(parent, "设置")
         from PyQt5.QtCore import QSize
         from PyQt5.QtWidgets import (
+            QBoxLayout,
             QCheckBox,
-            QComboBox,
             QScrollArea,
             QSpinBox,
             QTabWidget,
@@ -435,7 +476,8 @@ class SettingsDialog(FramelessDialog):
         self.theme_changed = False
         self._orig_theme = theme_mode or "light"
         work_area = parent.screen().availableGeometry() if parent else self.screen().availableGeometry()
-        self.setFixedSize(min(600, work_area.width() - 24), min(454, work_area.height() - 24))
+        width = min(600, work_area.width() - 24)
+        self.setFixedSize(width, min(454, work_area.height() - 24))
 
         lay = QVBoxLayout(self.body)
         lay.setContentsMargins(20, 12, 20, 14)
@@ -449,6 +491,7 @@ class SettingsDialog(FramelessDialog):
             scroll = QScrollArea(objectName="SeriesSettingsScroll")
             scroll.setFrameShape(QFrame.NoFrame)
             scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             page = QWidget(objectName="SeriesSettingsPage")
             fields = QVBoxLayout(page)
             fields.setContentsMargins(0, 16, 4, 8)
@@ -469,7 +512,9 @@ class SettingsDialog(FramelessDialog):
         data = section("数据")
         about = section("关于")
 
-        self.cmb_theme = QComboBox()
+        from .theme import ChoiceBox
+
+        self.cmb_theme = ChoiceBox()
         for key, text in (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")):
             self.cmb_theme.addItem(text, key)
         idx = max(0, self.cmb_theme.findData(theme_mode or "light"))
@@ -478,7 +523,7 @@ class SettingsDialog(FramelessDialog):
 
         from .theme import available_text_fonts
 
-        self.cmb_font = QComboBox()
+        self.cmb_font = ChoiceBox()
         for label, family in available_text_fonts():
             self.cmb_font.addItem(label, family)
         self.cmb_font.setCurrentIndex(
@@ -487,7 +532,7 @@ class SettingsDialog(FramelessDialog):
         field(appearance, "正文字体", self.cmb_font)
         appearance.addStretch(1)
 
-        self.cmb_sort = QComboBox()
+        self.cmb_sort = ChoiceBox()
         for key, text in (("updated", "最近更新"), ("created", "最近创建"), ("title", "标题")):
             self.cmb_sort.addItem(text, key)
         self.cmb_sort.setCurrentIndex(max(0, self.cmb_sort.findData(sort_mode or "updated")))
@@ -498,14 +543,19 @@ class SettingsDialog(FramelessDialog):
         path.setReadOnly(True)
         field(data, "数据文件夹", path)
         if parent is not None:
-            data_actions = QHBoxLayout()
             open_data = _button("打开数据文件夹")
-            open_data.clicked.connect(parent.open_data_dir)
-            data_actions.addWidget(open_data)
             backups = _button("本地备份…")
+            open_data.clicked.connect(parent.open_data_dir)
             backups.clicked.connect(parent.backup_dialog)
-            data_actions.addWidget(backups)
-            data_actions.addStretch(1)
+            available = width - lay.contentsMargins().left() - lay.contentsMargins().right() - 18
+            direction = (QBoxLayout.LeftToRight if open_data.sizeHint().width() + backups.sizeHint().width() + 8 <= available
+                         else QBoxLayout.TopToBottom)
+            data_actions = QBoxLayout(direction)
+            data_actions.setSpacing(8)
+            data_actions.addWidget(open_data, alignment=Qt.AlignLeft)
+            data_actions.addWidget(backups, alignment=Qt.AlignLeft)
+            if direction == QBoxLayout.LeftToRight:
+                data_actions.addStretch(1)
             data.addLayout(data_actions)
 
         sync_head = QHBoxLayout()
@@ -559,11 +609,13 @@ class SettingsDialog(FramelessDialog):
         btns.addStretch(1)
         cancel = _button("取消")
         cancel.setMinimumWidth(84)
+        cancel.setFixedHeight(36)
         cancel.setAutoDefault(False)
         cancel.clicked.connect(self.reject)
         btns.addWidget(cancel)
         done = _button("保存", "Primary")
         done.setMinimumWidth(84)
+        done.setFixedHeight(36)
         done.setDefault(True)
         done.clicked.connect(self.accept)
         btns.addWidget(done)
@@ -592,7 +644,10 @@ class SettingsDialog(FramelessDialog):
         try:
             self.apply()
         except OSError as exc:
-            self.message.setText(f"无法保存设置。请检查数据文件夹权限。\n{exc}")
+            self.message.setText("无法保存设置。请检查数据文件夹权限后重试。")
+            details = str(exc)
+            self.message.setToolTip(details)
+            self.message.setAccessibleDescription(details)
             self.message.show()
             return
         super().accept()
