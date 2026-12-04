@@ -5,7 +5,7 @@ import sys
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QProxyStyle, QStyle
+from PyQt5.QtWidgets import QComboBox, QProxyStyle, QStyle, QStyleOptionComboBox
 
 LIGHT = {
     "canvas": "#f4efea",
@@ -16,6 +16,7 @@ LIGHT = {
     "card_hover": "#fdf5f2",
     "card_border": "#e2dfdd",
     "card_border_strong": "#dcccc2",
+    "window_border": "#a77a72",
     "header": "#fae8e6",
     "ink": "#3c3c3c",
     "font_text": "宋体",
@@ -52,6 +53,7 @@ DARK = {
     "card_hover": "#2d2521",
     "card_border": "#332b27",
     "card_border_strong": "#4a3c36",
+    "window_border": "#a98277",
     "header": "#422e2a",
     "ink": "#f2eae4",
     "font_text": "宋体",
@@ -151,6 +153,21 @@ class _HanLinStyle(QProxyStyle):
                     center + QPointF(-3, 0), center + QPointF(-1, 2.2), center + QPointF(3.5, -2.6),
                 ]))
         painter.restore()
+
+
+class ChoiceBox(QComboBox):
+    """Draw the series chevron over the stylesheet's combo box frame."""
+
+    def paintEvent(self, event):  # noqa: N802
+        super().paintEvent(event)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        arrow = self.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxArrow, self)
+        if arrow.isEmpty():
+            return
+        option.rect = arrow
+        painter = QPainter(self)
+        _HanLinStyle._draw_arrow(option, painter, upward=False)
 
 
 def apply_theme(app, mode: str) -> None:
@@ -267,11 +284,12 @@ QWidget {{
     font-size: {int(13 * s)}px;
     color: {C['ink']};
 }}
-QMainWindow, #Root, #Workbench, #LibraryPage, #DocumentPage {{ background: {C['canvas']}; }}
+QMainWindow, #Workbench, #LibraryPage, #DocumentPage {{ background: {C['canvas']}; }}
+QMainWindow#NotesWindow {{ background: transparent; }}
 
 /* 顶栏 */
 #TitleBar {{
-    background: {C['card']}; border-bottom: 1px solid {C['card_border']};
+    background: transparent; border-bottom: 1px solid {C['card_border']};
 }}
 QLabel#TitleBrand, QLabel#DialogTitle, QLabel#CollectionTitle, QLineEdit#NoteTitle, QLabel#GeneratedTitle,
 QLabel#WelcomeTitle, QLabel#SetupTitle, QLabel#AboutTitle, QLabel#DateBig, QLabel#BrandPanelName {{

@@ -3,9 +3,11 @@
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from PyQt5.QtCore import QTimer
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtCore import QPoint, QRect, QTimer
+from PyQt5.QtWidgets import QApplication, QPushButton, QTabWidget
 
 from timodesk.settings import Settings
 from timodesk.store import Library
@@ -63,9 +65,46 @@ dlg2.spin_trash.setValue(3)
 dlg2.reject()
 check("取消不写入颜色、排序或清理周期", st.path.read_bytes() == before and st.get("theme_mode") == "light")
 
+with patch("timodesk.settings.os.replace", side_effect=PermissionError("测试：文件被占用")):
+    dlg2.accept()
+    check("保存失败后仍保留草稿并显示提示", dlg2.cmb_theme.currentData() == "dark" and not dlg2.message.isHidden())
+    try:
+        st.drop("theme_mode")
+    except PermissionError:
+        pass
+    check("保存和移除失败时保持磁盘及内存原值", st.path.read_bytes() == before and st.get("theme_mode") == "light")
+    check("失败后清理本次临时设置文件", not list(ROOT.glob(".settings-*.tmp")))
+
+dlg2.accept()
+check("解除占用后可重试草稿", st.get("theme_mode") == "dark" and st.get("trash_days") == 3)
+st.set("theme_mode", "light")
+
 w = MainWindow(lib)
 w.settings.set("sort_mode", "updated")
 check("主窗口能打开设置", hasattr(w, "open_settings"))
+
+with patch.object(w, "screen", return_value=SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 324, 302))):
+    narrow = SettingsDialog(w, st, "light", "updated", 2)
+narrow.move(20, 20)
+with patch("timodesk.ui.title_bar.motion_enabled", return_value=False):
+    narrow.show()
+app.processEvents()
+section = narrow.findChild(QTabWidget).currentWidget()
+data_buttons = [b for b in section.findChildren(QPushButton) if b.text() in ("打开数据文件夹", "本地备份…")]
+check("窄工作区的数据按钮不超出滚动区宽度",
+      len(data_buttons) == 2 and all(
+          b.mapTo(section.viewport(), QPoint(b.width(), 0)).x() <= section.viewport().width() for b in data_buttons
+      ))
+details = "路径无法写入 " + "目录/" * 180
+with patch.object(st, "update", side_effect=PermissionError(details)):
+    narrow.accept()
+app.processEvents()
+done = next(b for b in narrow.findChildren(QPushButton) if b.text() == "保存")
+check("保存失败详情留在提示中，窄窗口保留操作栏和正文空间",
+      narrow.message.toolTip() == details and narrow.message.height() <= 42
+      and done.mapTo(narrow, QPoint(0, done.height())).y() <= narrow.height()
+      and section.viewport().height() >= 50)
+narrow.reject()
 
 font_before = w.settings.get("font_family", "Microsoft YaHei")
 other_fonts = [family for _, family in available_text_fonts() if family != font_before]

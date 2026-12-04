@@ -57,7 +57,13 @@ def compare_zh(a: str, b: str) -> int:
     fn = _cmp_fn()
     if fn is not None:
         try:
-            r = fn(_ZH_LCID, 0, a, len(a), b, len(b))
+            # Windows counts UTF-16 code units, while len() counts Unicode code points.
+            if "\0" in a or "\0" in b:
+                size_a = len(a.encode("utf-16-le", errors="surrogatepass")) // 2
+                size_b = len(b.encode("utf-16-le", errors="surrogatepass")) // 2
+            else:
+                size_a = size_b = -1
+            r = fn(_ZH_LCID, 0, a, size_a, b, size_b)
             if r:
                 return r - 2  # 1=小于 2=相等 3=大于
         except Exception:
@@ -301,6 +307,11 @@ class Snapshot:
     contents: dict[str, str] = field(default_factory=dict)
 
 
+@functools.lru_cache(maxsize=1024)
+def _lower_search_body(body: str) -> str:
+    return body.lower()
+
+
 class Library:
     """一个本地库：目录 + library.json + notes/ + attachments/。"""
 
@@ -343,6 +354,7 @@ class Library:
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
         self.load_error = None
         self.bad_files = []
+        self._saved_signature = None
         if not self.json_path.exists():
             return self
         try:
@@ -379,6 +391,7 @@ class Library:
             except OSError:
                 self.bad_files.append(p.name)
                 self._content[n.id] = ""
+        self._saved_signature = json.dumps({**data, "savedAt": ""}, ensure_ascii=False, separators=(",", ":"))
         return self
 
     def save(self) -> None:
@@ -402,7 +415,7 @@ class Library:
         # 打字时只有正文变化（正文单独存 .md），这份索引其实没动；savedAt 只写不读，
         # 比较时剔掉它，内容一致就不重写整份 library.json（1000 条约 350KB、13ms）。
         signature = text.replace(f'"savedAt":"{payload["savedAt"]}"', '"savedAt":""', 1)
-        if signature == self._saved_signature:
+        if signature == self._saved_signature and self.json_path.is_file():
             return
         tmp.write_text(text, encoding="utf-8")
         _replace_retry(tmp, self.json_path)
@@ -506,7 +519,13 @@ class Library:
     def sort_notes(self, notes: list[Note], order: str = "updated") -> None:
         """就地排序，标题用中文拼音序（见 compare_zh）。"""
         if order == "title":
-            notes.sort(key=functools.cmp_to_key(self._cmp_by_title))
+            title_key = functools.cmp_to_key(compare_zh)
+
+            def key(note):
+                body = "" if note.title and note.title.strip() else self.content(note.id)
+                return (not note.pinned_at, title_key(note.display_title(body)), note.id)
+
+            notes.sort(key=key)
         else:
             notes.sort(key=lambda n: n.sort_key(order))
 
@@ -523,19 +542,6 @@ class Library:
         self.sort_notes(out, order)
         return out
 
-    def _cmp_by_title(self, a: Note, b: Note) -> int:
-        pa = 0 if a.pinned_at else 1
-        pb = 0 if b.pinned_at else 1
-        if pa != pb:
-            return -1 if pa < pb else 1
-        c = compare_zh(
-            a.display_title(self._content.get(a.id, "")),
-            b.display_title(self._content.get(b.id, "")),
-        )
-        if c:
-            return c
-        return (a.id > b.id) - (a.id < b.id)  # 标题相同时给个稳定次序
-
     def search(self, query: str, state: str = "active", pool: list[Note] | None = None) -> list[Note]:
         q = (query or "").strip().lower()
         if not q:
@@ -545,20 +551,21 @@ class Library:
         for n in pool if pool is not None else self.notes.values():
             if pool is None and n.state != state:
                 continue
-            hay = " ".join(
-                [
-                    n.title or "",
-                    n.description or "",
-                    n.url or "",
-                    n.account or "",
-                    n.remark or "",
-                    " ".join(n.tags),
-                    self.content(n.id),
-                ]
-            ).lower()
-            if all(t in hay for t in terms):
-                hits.append(n)
-        hits.sort(key=lambda n: -parse_iso(n.updated_at or n.created_at))
+            metadata = " ".join((
+                n.title or "", n.description or "", n.url or "", n.account or "",
+                n.remark or "", " ".join(n.tags),
+            )).lower()
+            missing = [term for term in terms if term not in metadata]
+            if missing:
+                # Terms contain no whitespace and cannot match across the field separator.
+                # Cache by body text so edits and synchronization naturally use a new key.
+                body = self.content(n.id)
+                searchable = _lower_search_body(body) if len(body) <= 8192 else body.lower()
+                if any(term not in searchable for term in missing):
+                    continue
+            hits.append(n)
+        # Keep the old view's pinned tie-break without sorting every note before filtering.
+        hits.sort(key=lambda n: (-parse_iso(n.updated_at or n.created_at), pool is None and not n.pinned_at))
         return hits
 
     # ---------- 变更 ----------

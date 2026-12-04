@@ -2,21 +2,20 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import json
-import os
 import sys
 import time
 
 from PyQt5.QtCore import QLockFile, QObject
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 
+from .activation import instance_name
+
 
 class LibraryInstance(QObject):
     def __init__(self, root, parent=None):
         super().__init__(parent)
-        identity = os.path.normcase(str(root.resolve()))
-        self.name = "HanLinNotes-" + hashlib.sha256(os.fsencode(identity)).hexdigest()
+        self.name = instance_name(root)
         self.lock = QLockFile(str(root.parent / ("." + self.name + ".lock")))
         self.lock.setStaleLockTime(0)
         self.server = QLocalServer(self)

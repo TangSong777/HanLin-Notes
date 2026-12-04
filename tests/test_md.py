@@ -2,6 +2,7 @@
 import shutil
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
 from PyQt5.QtWidgets import QApplication
@@ -43,22 +44,28 @@ check("待办保留原文", "- [ ] 待办" in md)
 QApplication.clipboard().setText(md)
 check("剪贴板写入", "正文" in QApplication.clipboard().text())
 
-# 直接调导出（绕过文件对话框）
+# 走实际导出入口，只替换文件选择和结果弹窗。
 out = Path("worklib_md/out/笔记.md")
 out.parent.mkdir(parents=True, exist_ok=True)
-gmd = note_markdown(g, "").replace("../../../attachments/", "attachments/")
-out.write_text(gmd, encoding="utf-8")
-import re
-rels = sorted(set(re.findall(r"\]\((attachments/[^)\s]+)\)", gmd)))
-check("图库 md 引用附件", bool(rels))
-src = lib.attachment_abspath(rels[0].split("/", 1)[1])
-check("附件可解析到文件", Path(src).exists())
-dst = out.parent / rels[0]
-dst.parent.mkdir(parents=True, exist_ok=True)
-shutil.copy2(src, dst)
-check("图片已复制", dst.exists())
+with patch("timodesk.ui.main_window.QFileDialog.getSaveFileName", return_value=(str(out), "Markdown")), \
+        patch("timodesk.ui.main_window.info") as report:
+    win._export_markdown(g)
+    check("图库导出汇报已复制的图片", report.called and "新增 1 个" in report.call_args.args[2])
+check("图库 md 引用附件", f"]({rel})" in out.read_text(encoding="utf-8"))
+check("图片已复制且字节一致", (out.parent / rel).read_bytes() == img.read_bytes())
+
+protected = lib.note_path(n.id)
+before = protected.read_bytes()
+with patch("timodesk.ui.main_window.QFileDialog.getSaveFileName", return_value=(str(protected), "Markdown")), \
+        patch("timodesk.ui.main_window.error") as report:
+    win._export_markdown(g)
+    check("Markdown 界面阻止覆盖资料库正文", report.called and protected.read_bytes() == before)
+    report.reset_mock()
+    win._export_pdf(g)
+    check("PDF 界面阻止覆盖资料库正文", report.called and protected.read_bytes() == before)
 
 # 中文标题的安全文件名
+import re
 safe = re.sub(r'[\\/:*?"<>|]', "_", '给 Eons/信: 2026?').strip()[:60]
 check("非法字符被替换", "/" not in safe and ":" not in safe)
 

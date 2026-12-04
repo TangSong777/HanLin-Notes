@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
+from .activation import preferred_data_dir
 from .importer import import_export
 from .instance import LibraryInstance
 from .render import warm_up as _warm_up_render
@@ -37,17 +38,9 @@ APP_NAME = "寒淋笔记"
 APP_VERSION = __version__
 
 
-def base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
-
-
 def data_dir() -> Path:
     """便携优先：程序目录/Data；不可写时退到用户目录。"""
-    env = os.environ.get("HANLIN_DATA_DIR") or os.environ.get("TIMO_DATA_DIR")
-    desktop_data = base_dir() / "Data"
-    d = desktop_data if (desktop_data / ".hanlin-portable").is_file() or not env else Path(env)
+    d = preferred_data_dir()
     from .sync import local_restore_pending
 
     if local_restore_pending(d):

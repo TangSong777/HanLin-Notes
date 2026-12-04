@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
@@ -12,7 +13,6 @@ from PyQt5.QtGui import (
     QFont,
     QFontMetrics,
     QPainter,
-    QPainterPath,
     QPen,
     QPixmap,
 )
@@ -22,6 +22,7 @@ from .motion import FAST, REORDER, SLOW, duration, mix
 
 from ..store import TYPE_LABELS
 from .theme import C, reading_font
+from .thumbnails import file_revision, rounded_thumbnail
 from .visuals import glyph, motion_enabled
 
 
@@ -55,7 +56,12 @@ def _wrap_lines(text: str, fm: QFontMetrics, width: int, max_lines: int) -> list
     lines: list[str] = []
     rest = text
     while rest and len(lines) < max_lines:
-        lo, hi = 0, len(rest)
+        # Bracket the visible prefix before measuring it. Starting the binary
+        # search at the midpoint would shape half of a long note for two lines.
+        lo, hi = 0, min(32, len(rest))
+        while hi < len(rest) and fm.horizontalAdvance(rest[:hi]) <= width:
+            lo = hi
+            hi = min(hi * 2, len(rest))
         while lo < hi:
             mid = (lo + hi + 1) // 2
             if fm.horizontalAdvance(rest[:mid]) <= width:
@@ -77,49 +83,47 @@ def _wrap_lines(text: str, fm: QFontMetrics, width: int, max_lines: int) -> list
 class NoteCardDelegate(QStyledItemDelegate):
     """笔记列表卡片：类型 + 摘要 + 时间 + 颜色条 + 置顶。"""
 
+    COVER_LIMIT = 256
+
     def __init__(self, lib, parent=None):
         super().__init__(parent)
         self.lib = lib
         self.show_topic = False
         self.term = ""  # 搜索词：命中处会在摘要里刷底色
-        self._covers: dict[str, QPixmap | None] = {}
+        self._cover_refresh = 0
+        self._covers: OrderedDict[Path, tuple[int, tuple[int, int, int, int] | None, QPixmap | None]] = OrderedDict()
+
+    def refresh_covers(self) -> None:
+        self._cover_refresh += 1
 
     def sizeHint(self, option, index) -> QSize:
         grid = self.parent()
         return grid.gridSize() if isinstance(grid, NoteList) and grid.gridSize().isValid() else QSize(274, 166)
 
     def _cover(self, note) -> QPixmap | None:
-        """图库笔记取第一张图当封面（按笔记 id 缓存，滚动时不重复解码）。"""
         if note.type != "gallery" or not note.images:
             return None
-        key = f"{note.id}:{note.images[0]}"
-        if key in self._covers:
-            return self._covers[key]
-        pm = QPixmap()
+        path = self.lib.attachment_abspath(note.images[0])
+        cached = self._covers.pop(path, None)
+        if cached is not None and cached[0] == self._cover_refresh:
+            self._covers[path] = cached
+            return cached[2]
+
+        # Revalidate once per list refresh; repeated paint events reuse the result.
+        version = None
+        cover = None
         try:
-            path = self.lib.attachment_abspath(note.images[0])
-            if path and Path(path).exists():
-                pm = QPixmap(str(path))
-        except Exception:
-            pm = QPixmap()
-        if pm.isNull():
-            self._covers[key] = None
-            return None
-        side = 54 * 2  # 2 倍图，缩放到 54 时更清楚
-        pm = pm.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        out = QPixmap(54, 54)
-        out.fill(Qt.transparent)
-        p = QPainter(out)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        path_ = QPainterPath()
-        path_.addRoundedRect(0, 0, 54, 54, 8, 8)
-        p.setClipPath(path_)
-        x = (54 - pm.width()) // 2
-        y = (54 - pm.height()) // 2
-        p.drawPixmap(x, y, pm)
-        p.end()
-        self._covers[key] = out
-        return out
+            version = file_revision(path)
+            if cached is not None and cached[1] == version and cached[2] is not None:
+                cover = cached[2]
+            else:
+                cover = rounded_thumbnail(path, 118, 16, cover=True)
+        except (OSError, ValueError):
+            pass
+        self._covers[path] = (self._cover_refresh, version, cover)
+        if len(self._covers) > self.COVER_LIMIT:
+            self._covers.popitem(last=False)
+        return cover
 
     def paint(self, painter: QPainter, option, index):
         note = self.lib.notes.get(index.data(Qt.UserRole))
@@ -324,7 +328,7 @@ class TopicDelegate(QStyledItemDelegate):
         self.counts: dict[str, int] = {}
 
     def sizeHint(self, option, index) -> QSize:
-        return QSize(180, 36)
+        return QSize(120, 36)
 
     def paint(self, painter: QPainter, option, index, *, reordering=False, floating=False):
         topic = index.data(Qt.UserRole)
@@ -497,6 +501,12 @@ class NoteList(QListWidget):
             self._may_open = False
 
     def keyPressEvent(self, e):  # noqa: N802
+        if self.currentItem() and (e.key() == Qt.Key_Menu or
+                                   e.key() == Qt.Key_F10 and e.modifiers() == Qt.ShiftModifier):
+            self.scrollToItem(self.currentItem())
+            self.customContextMenuRequested.emit(self.visualItemRect(self.currentItem()).center())
+            e.accept()
+            return
         if e.key() in (Qt.Key_Return, Qt.Key_Enter) and self.open_on_click and self.currentItem():
             self.openRequested.emit(self.currentItem())
             return

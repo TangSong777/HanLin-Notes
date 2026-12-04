@@ -30,7 +30,8 @@ HTLEFT, HTRIGHT, HTTOP = 10, 11, 12
 HTTOPLEFT, HTTOPRIGHT = 13, 14
 HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT = 15, 16, 17
 
-RESIZE_BORDER = 7  # 边缘可缩放宽度（像素）
+RESIZE_BORDER = 7  # 直边可缩放宽度（逻辑像素）
+RESIZE_CORNER = 22  # 靠近两边交界处时优先斜向缩放
 
 WINDOW_RADIUS = 11  # 窗口圆角
 
@@ -52,17 +53,25 @@ def app_icon() -> QIcon:
     return QIcon()
 
 
-def rounded_mask(width: int, height: int, radius: int = WINDOW_RADIUS) -> QRegion:
+def rounded_outline(rect: QRectF, radius: float) -> QPainterPath:
     path = QPainterPath()
-    path.addRoundedRect(0, 0, width, height, radius, radius)
-    return QRegion(path.toFillPolygon().toPolygon())
+    path.addRoundedRect(rect, radius, radius)
+    return path
+
+
+def rounded_mask(width: int, height: int, radius: int = WINDOW_RADIUS) -> QRegion:
+    outline = rounded_outline(QRectF(0, 0, width, height), radius)
+    return QRegion(outline.toFillPolygon().toPolygon())
 
 
 class FrameEdge(QWidget):
     """覆盖在最上层的一条圆角描边，让无边框窗口有清晰的轮廓。"""
 
-    def __init__(self, parent):
+    def __init__(self, parent, radius: int = WINDOW_RADIUS, *, stroke: int = 1, color_key: str = "line"):
         super().__init__(parent)
+        self.radius = radius
+        self.stroke = stroke
+        self.color_key = color_key
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setFocusPolicy(Qt.NoFocus)
@@ -70,15 +79,13 @@ class FrameEdge(QWidget):
     def paintEvent(self, ev):  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        pen = QPen(QColor(C["line"]))
-        pen.setWidth(1)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(
-            QRectF(0.5, 0.5, self.width() - 1, self.height() - 1),
-            WINDOW_RADIUS,
-            WINDOW_RADIUS,
-        )
+        rect = QRectF(self.rect())
+        border = rounded_outline(rect, self.radius)
+        inset = self.stroke
+        inner = rect.adjusted(inset, inset, -inset, -inset)
+        if not inner.isEmpty():
+            border.addPath(rounded_outline(inner, self.radius - inset))
+        p.fillPath(border, QColor(C[self.color_key]))
 
 
 class TitleBar(QWidget):
@@ -239,7 +246,7 @@ class FramelessDialog(QDialog):
         outer.addWidget(self.body, 1)
 
     def add_edge(self):
-        self._edge = FrameEdge(self)
+        self._edge = FrameEdge(self, self.RADIUS)
         self._edge.setGeometry(self.rect())
         self._edge.raise_()
 

@@ -1,3 +1,4 @@
+#define HanLinProduct "Notes"
 #define MyAppName "寒淋笔记"
 #define SetupIntroZh "在本机整理笔记、文章和图片。升级便携版时，可以选择原来的程序文件夹。"
 #define SetupIntroEn "Organize notes, articles and images on this computer. To upgrade a portable copy, select its existing folder."
@@ -14,13 +15,12 @@
 
 [Setup]
 AppId={{F4E2BFC9-54D1-479E-A6C2-F716EE8932D7}
-AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher=TangSong777
 VersionInfoProductName={#MyAppName}
+VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoVersion={#MyAppVersion}
 DefaultDirName={localappdata}\Programs\HanLin\HanLin-Notes
-DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
 OutputBaseFilename=HanLin-Notes-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\hanlin-notes.ico
@@ -33,7 +33,7 @@ Source: "{#PayloadDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreve
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\寒淋笔记"; Filename: "{app}\HanLin-Notes.exe"; WorkingDir: "{app}"
+Name: "{group}\寒淋笔记"; Filename: "{app}\HanLin-Notes.exe"; WorkingDir: "{app}"; AppUserModelID: "HanLin.Notes.Desktop"
 
 [Run]
-Filename: "{app}\HanLin-Notes.exe"; WorkingDir: "{app}"; Description: "{cm:HanLinLaunch,{#MyAppName}}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\HanLin-Notes.exe"; WorkingDir: "{app}"; Description: "{cm:HanLinLaunch,{cm:HanLinNotesName}}"; Flags: postinstall nowait skipifsilent

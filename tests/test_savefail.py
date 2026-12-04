@@ -3,11 +3,14 @@
 import shutil
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 from timodesk.store import Library
 from timodesk.ui.main_window import MainWindow
+from timodesk.ui.tray import TrayIcon
 
 ROOT = Path("worklib_sf")
 shutil.rmtree(ROOT, ignore_errors=True)
@@ -30,8 +33,10 @@ def check(name, cond):
 lib = Library(ROOT).load()
 t = lib.add_topic("测试")
 n = lib.add_note(t.id, "note")
+other = lib.add_note(t.id, "note", content="第二条笔记")
 lib.set_content(n.id, "初始")
 lib.save()
+save = lib.save
 w = MainWindow(lib)
 w.editor.set_note(lib.notes[n.id])
 
@@ -45,10 +50,40 @@ check("只提示一次", w._save_error_shown is True)
 
 # 恢复正常后应能再保存
 w._pending_save = (n.id, "恢复后的内容", None)
-w.lib.save = lambda: None
+w.lib.save = save
 w._flush_save()
 check("恢复后状态已保存", w.editor.save_state.text() == "已保存")
 
+w.show()
+w._reload_notes(select_id=n.id)
+w._open_document(animate=False)
+w.editor.edit.setPlainText("未保存的草稿")
+original_row = w.note_list.currentRow()
+next_row = next(i for i in range(w.note_list.count()) if w.note_list.item(i).data(Qt.UserRole) == other.id)
+counts = len(lib.notes)
+with patch.object(lib, "set_content", side_effect=OSError("sharing violation")), patch.object(QApplication, "quit") as quit_app:
+    w.note_list.setCurrentRow(next_row)
+    w._open_grid_note(w.note_list.item(next_row))
+    w._show_library()
+    w.select_nav("trash")
+    w.search.setText("第二条")
+    w.new_note()
+    check("切换、新建和搜索都保留原编辑区", w.editor.note is n
+          and w.editor.edit.toPlainText() == "未保存的草稿" and len(lib.notes) == counts
+          and w.note_list.currentRow() == original_row and not w.search.text()
+          and w.workspace.currentWidget() is w.document_page and w.view[0] == "all")
+    check("保存失败会取消关闭", not w.close() and w.isVisible() and w.editor.save_state.text() == "未保存")
+    tray = TrayIcon(w)
+    w.tray = tray
+    tray.quit_app()
+    check("托盘退出也保留草稿", not quit_app.called and not w._quitting and w.isVisible())
+    tray.detach()
+    w.tray = None
+check("恢复写盘后将原草稿保存到原笔记", w.save_now()
+      and lib.note_path(n.id).read_text(encoding="utf-8") == "未保存的草稿"
+      and lib.content(other.id) == "第二条笔记")
+w._open_grid_note(w.note_list.item(next_row))
+check("自动保存恢复后可正常切换", w.editor.note is other)
 w.close()
 print(f"\ntotal: {ok} / {ok + fail}")
 sys.exit(0 if fail == 0 else 1)

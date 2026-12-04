@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import QApplication
 from timodesk.store import Library
 from timodesk.ui.main_window import MainWindow
 from timodesk.ui.theme import C
-from timodesk.ui.widgets import NoteCardDelegate, _draw_line
+from timodesk.ui.widgets import NoteCardDelegate, _draw_line, _wrap_lines
 
 ROOT = Path("worklib_ch")
 shutil.rmtree(ROOT, ignore_errors=True)
@@ -62,6 +62,19 @@ line = "今天看到一只孤独的猫"
 i = line.find("孤独")
 segs = (line[:i], line[i:i + 2], line[i + 2:])
 check("分段宽度自洽", abs(sum(fm.width(s) for s in segs) - fm.width(line)) <= 1)
+
+class FixedMetrics:
+    longest = 0
+
+    def horizontalAdvance(self, text):
+        self.longest = max(self.longest, len(text))
+        return len(text)
+
+
+metrics = FixedMetrics()
+summary = _wrap_lines("  " + "甲乙丙丁" * 20000, metrics, 20, 2)
+check("长摘要保留两行排版和省略号", summary == ["甲乙丙丁" * 5, "甲乙丙丁" * 4 + "甲乙丙…"])
+check("测量停在可见文字附近", metrics.longest <= 32)
 
 w._clear_search()
 w._reload_notes()
