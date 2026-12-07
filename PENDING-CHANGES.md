@@ -4,6 +4,12 @@
 > 发版时整本读完，逐条核对是否已写进 `CHANGELOG.md`，然后清空本文件。
 > 只写事实，不写推理过程。历史条目不要回头修改。
 
+## 2026-12-07 — 同步状态文案与测试运行器
+
+- `autosync.status_text()` 的 `diverged` 文案改准确（现在下一趟会自动合并，不再说「两份内容都已保留」）。
+- 新增 `tests/test_autosync.py`（11 项）把 pushed/pulled/same/unpaired/diverged/merged/去重/unknown/空输入的文案全部钉住，防止以后又出现「暂无法确定」兜底吞掉新状态。
+- `tests/run_all.py` 单条用例失败时自动重跑一次：`test_undo` 这类依赖真实按键与焦点的用例在连跑几十个窗口后偶尔会漏一次，重跑仍失败才算回归。
+
 ## 2026-12-07 — 解析密码不能被静默覆盖
 
 - `SecretVault.set_password()` 新增 `replace` 参数：库已经设过解析密码时直接调用会抛 `SecretError`，不再静默换掉校验值让旧密文永久解不开；`change_password()` 内部显式传 `replace=True`。

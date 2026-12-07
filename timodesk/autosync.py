@@ -52,7 +52,7 @@ def status_text(result) -> str:
         "pushed": "已同步到云端。",
         "pulled": "已同步云端更新，原内容已备份。",
         "same": "本地和云端已同步。",
-        "diverged": "本地和云端都有改动，两份内容都已保留。",
+        "diverged": "本地和云端都有改动，下一次同步会逐条合并。",
         "unpaired": "配对后会自动同步。",
     }
     count = (result or {}).get("deduplicated", 0)
