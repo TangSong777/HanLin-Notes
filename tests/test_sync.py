@@ -469,6 +469,104 @@ class TestDivergedConflict(SyncTestBase):
         self.assertEqual(b.status(), "same")
 
 
+
+class TestMergeConvergence(SyncTestBase):
+    """连续多轮分叉、基准提交丢失、基准推进这三条路径。"""
+
+    def test_10_two_rounds_of_divergence_converge(self):
+        """连续两轮分叉都能收敛，副本只按真实冲突增加。"""
+        a, lib_a = self.new_client("a10")
+        note = self.add_note(lib_a, "共同基线", "基线内容")
+        a.push()
+
+        b, _ = self.new_client("b10", with_library=False)
+        b.pull()
+
+        # 第一轮：两边各改一次（A 侧用客户端持有的库，和真实用法一致）
+        self.set_note_content(a.library, note, "A 第一轮")
+        a.push()
+        self.set_note_content(self.reload(b.data_dir), note, "B 第一轮")
+        first = b.sync_once()
+        self.assertEqual(first["state"], "merged")
+        self.assertEqual(first["conflicts"], 1)
+
+        # A 跟上合并结果（pull 后客户端持有的库应当已经对齐磁盘），再改一次并推送
+        a.pull()
+        self.assertEqual(len(a.library.notes), 2, "pull 之后客户端持有的库没跟上磁盘")
+        self.set_note_content(a.library, note, "A 第二轮")
+        a.push()
+
+        # 第二轮：B 也再改一次
+        self.set_note_content(self.reload(b.data_dir), note, "B 第二轮")
+        self.assertEqual(b.status(), "diverged")
+        second = b.sync_once()
+        self.assertEqual(second["state"], "merged")
+        self.assertEqual(second["conflicts"], 1)
+
+        merged = self.reload(b.data_dir)
+        contents = {merged.content(item.id) for item in merged.notes.values()}
+        for text in ("A 第二轮", "B 第二轮"):
+            self.assertIn(text, contents)
+        # 第一轮里没胜出的那一版应当作为副本留着（谁胜出取决于更新时间）
+        self.assertTrue({"A 第一轮", "B 第一轮"} & contents, "第一轮的内容一份都没留下")
+        # 每轮各留一份副本；第一轮的副本不会被再复制一次
+        copies = [n for n in merged.notes.values() if "冲突" in (n.title or "")]
+        self.assertEqual(len(copies), 2)
+        self.assertEqual(b.status(), "same")
+
+    def test_11_missing_base_commit_falls_back(self):
+        """基准提交在服务端不存在时，合并降级为「谁新用谁 + 副本」，不报错。"""
+        a, lib_a = self.new_client("a11")
+        note = self.add_note(lib_a, "共同基线", "基线内容")
+        a.push()
+
+        b, _ = self.new_client("b11", with_library=False)
+        b.pull()
+
+        self.set_note_content(self.reload(a.data_dir), note, "A 的版本")
+        a.push()
+
+        self.set_note_content(self.reload(b.data_dir), note, "B 的版本")
+        # 把本机记住的基准改成服务端并不存在的提交
+        b._update_credential({"baseCommit": "a" * 40})
+        self.assertEqual(b.status(), "diverged")
+
+        outcome = b.sync_once()
+        self.assertEqual(outcome["state"], "merged")
+        merged = self.reload(b.data_dir)
+        contents = {merged.content(item.id) for item in merged.notes.values()}
+        self.assertIn("A 的版本", contents)
+        self.assertIn("B 的版本", contents)
+        self.assertEqual(b.status(), "same")
+
+    def test_12_base_commit_advances_after_merge(self):
+        """合并后基准跟上远端 head，自动推送后状态回到 same。"""
+        a, lib_a = self.new_client("a12")
+        note = self.add_note(lib_a, "共同基线", "基线内容")
+        a.push()
+
+        b, _ = self.new_client("b12", with_library=False)
+        b.pull()
+        before = b.base_commit
+        self.assertIsNotNone(before)
+
+        self.set_note_content(self.reload(a.data_dir), note, "A 的版本")
+        a.push()
+        remote_head = a.base_commit
+        self.assertIsNotNone(remote_head)
+
+        self.set_note_content(self.reload(b.data_dir), note, "B 的版本")
+        outcome = b.sync_once()
+        self.assertEqual(outcome["state"], "merged")
+        after = b.base_commit
+        self.assertIsNotNone(after)
+        self.assertNotEqual(after, before)
+        # 合并后又自动推了一次，基准不能停在合并前那个 head 上
+        self.assertNotEqual(after, remote_head)
+        self.assertEqual(b.status(), "same")
+        # A 还没拉过合并结果
+        self.assertEqual(a.status(), "behind")
+
 class TestStaleHeadSameDevice(SyncTestBase):
     def test_05_stale_head_same_device(self):
         """同设备本地基线过期：status behind，push 抛 ConflictError 且基线不变。"""

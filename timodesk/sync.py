@@ -2141,7 +2141,13 @@ class SyncClient:
         base_id = str(self.credential.get("baseCommit") or "")
         if not base_id:
             return None
-        commit = self._fetch_commit(base_id, token)
+        try:
+            commit = self._fetch_commit(base_id, token)
+        except InvalidCommitError as exc:
+            # 基准提交在服务端已经不在了（被清理、换过服务器或本机凭据被改过）：
+            # 退化成「谁新用谁、另一份留副本」，不能因此让整次合并失败。
+            LOGGER.info("基准提交不可用，退化为按更新时间合并：%s", exc)
+            return None
         files = [item for item in commit.get("files") or [] if isinstance(item, dict)]
         wanted = [
             item for item in files
@@ -2207,6 +2213,7 @@ class SyncClient:
                 local = Library(self.data_dir).load()
                 report = merge_into(local, stage, base_dir)
                 LOGGER.info("合并云端提交 %s：%s", target_id, report.summary())
+                self._refresh_library()
                 self._update_credential(
                     {"baseCommit": target_id, "lastSyncAt": _utc_now_iso()}
                 )
@@ -2299,6 +2306,7 @@ class SyncClient:
                     )
                 backup = self._backup_current()
                 self._swap_in(stage, backup, target_id)
+                self._refresh_library()
                 return PullResult(
                     commit_id=target_id,
                     parent=parent_value if isinstance(parent_value, str) else None,
@@ -2462,6 +2470,22 @@ class SyncClient:
             ) from exc
         LOGGER.info("已备份当前笔记库到 %s", backup)
         return backup
+
+    def _refresh_library(self) -> None:
+        """整库切换或合并之后，让客户端持有的 Library 重新对齐磁盘。
+
+        否则下一次 ``push()`` 会先用切换前读进内存的旧数据 ``save()``，
+        把刚拉下来或刚合并出来的内容整段覆盖掉。
+        """
+        library = self.library
+        if library is None:
+            return
+        try:
+            if Path(getattr(library, "root")) != self.data_dir:
+                return
+            library.load()
+        except (OSError, ValueError) as exc:  # pragma: no cover - 磁盘异常
+            LOGGER.warning("刷新本地库失败：%s", exc)
 
     def _swap_in(self, stage: Path, backup: Path | None, commit_id: str) -> None:
         parent = self.data_dir.parent
