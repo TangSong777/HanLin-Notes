@@ -6,6 +6,14 @@
 
 当前稳定版本：**1.2.0**
 
+## 2026-12-07 — 库体检与并发保存修复
+
+- `store.save()` 与 `store.set_content()` 的临时文件改用 `tempfile.mkstemp` 唯一名（原来固定为 `library.json.tmp` 与 `<id>.md.tmp`）。自动同步线程与界面线程同时保存时会撞同一个临时文件，`Data/error.log` 里的 `FileNotFoundError: library.json.tmp -> library.json` 即此。`_replace_retry()` 另外把「源文件已被对方搬走、目标已存在」视为成功。
+- 备份拆成两类：含附件的完整备份每天一份、保留 2 份（`-full.zip`）；其余每日快照只含索引、正文与历史，约 1 MB、保留 5 份。新增 `backup.need_full()`，`_schedule_backup()` 据此决定这一轮打不打附件。此前按「每份 38 MB × 7 份」会涨到 270 MB。
+- 真实库（1009 条）体检与修复：7 张图片的 `note.images` 仍是导入时的 URL 编码文件名（磁盘上是解码名），预览里裂开——已按 `unquote` 还原，130 条图片引用现在全部指向真实文件；清掉 6 份 0.57 MB 的旧版备份（不含附件，已被新备份覆盖）。体检结论：md 与条目 1:1、无孤儿、无悬空 `topic_id`、无未引用附件。
+- 设备凭据清掉 5 条 `127.0.0.1` 测试残留，只留 `https://sync.yanghanlin.cn`（该条目 `baseCommit` 为空，即云端从未收到过内容，正好可以先启用加密再首传）。
+- 测试：`test_backup.py` 改测两类备份的保留与 `need_full()`，17 项；全量 68/68 通过。
+
 ## 2026-12-07 — 移除导入导出入口，云同步加端到端加密
 
 - 删掉「导入」「导出」两个子菜单与背后的 `import_zip`/`import_folder`/`_do_import`/`_import_package`/`export_zip`/`export_md_tree`/`_backup_current`/`_restore_from_backup`；拖拽只接受 `.md/.markdown/.txt`（zip 与文件夹不再导入）；欢迎页改成「开始使用」单按钮。数据层 `importer.import_export` 与 `exporter.export_zip/export_markdown_tree` 保留给测试与迁移工具，界面无入口。

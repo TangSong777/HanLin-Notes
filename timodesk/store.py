@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -88,11 +89,22 @@ STATE_LABELS = {"active": "笔记", "archived": "归档", "trash": "回收站"}
 
 
 def _replace_retry(tmp: Path, target: Path, attempts: int = 6) -> None:
-    """Windows 上杀毒/搜索索引会短暂占用目标文件，替换失败就退避重试。"""
+    """Windows 上杀毒/搜索索引会短暂占用目标文件，替换失败就退避重试。
+
+    自动同步线程与界面线程可能同时保存，各自的临时文件名是唯一的；若对方的
+    ``os.replace`` 先把临时文件搬走了，这里会看到 ``FileNotFoundError``——目标
+    已经是刚写好的同一份内容，当成功处理即可。
+    """
     for attempt in range(attempts):
         try:
             os.replace(tmp, target)
             return
+        except FileNotFoundError:
+            if target.is_file():
+                return
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.05 * (attempt + 1))
         except PermissionError:
             if attempt == attempts - 1:
                 raise
@@ -408,7 +420,6 @@ class Library:
             ],
             "notes": [n.to_json() for n in self.notes.values()],
         }
-        tmp = self.json_path.with_suffix(".json.tmp")
         # 紧凑输出：1000 条笔记约 630KB → 400KB，序列化 17.8ms → 2.6ms。
         # library.json 是程序内部数据文件，读取只依赖 JSON 本身，与缩进无关。
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -417,8 +428,15 @@ class Library:
         signature = text.replace(f'"savedAt":"{payload["savedAt"]}"', '"savedAt":""', 1)
         if signature == self._saved_signature and self.json_path.is_file():
             return
-        tmp.write_text(text, encoding="utf-8")
-        _replace_retry(tmp, self.json_path)
+        # 临时文件用唯一名：自动同步线程与界面线程会同时保存，固定名会互相踩。
+        fd, name = tempfile.mkstemp(prefix=".library-", suffix=".tmp", dir=self.root)
+        os.close(fd)
+        tmp = Path(name)
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            _replace_retry(tmp, self.json_path)
+        finally:
+            tmp.unlink(missing_ok=True)
         self._saved_signature = signature
 
     # ---------- 撤销用的快照 ----------
@@ -501,9 +519,14 @@ class Library:
                     pass
         p = self.note_path(note_id)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".md.tmp")
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        _replace_retry(tmp, p)
+        fd, name = tempfile.mkstemp(prefix=".note-", suffix=".tmp", dir=p.parent)
+        os.close(fd)
+        tmp = Path(name)
+        try:
+            tmp.write_text(text, encoding="utf-8", newline="\n")
+            _replace_retry(tmp, p)
+        finally:
+            tmp.unlink(missing_ok=True)
         self._content[note_id] = text
 
     def sorted_topics(self, state: str = "active") -> list[Topic]:

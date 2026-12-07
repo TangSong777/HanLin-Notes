@@ -13,6 +13,9 @@ from pathlib import Path
 KEEP = 7
 PREFIX = "hanlin-backup-"
 LEGACY_PREFIX = "timo-backup-"   # 旧版本留下的备份，仍然要能列出来
+FULL_SUFFIX = "-full"            # 名字里带这个标记的备份含附件
+FULL_KEEP = 2                    # 含附件的完整备份只留两份（每份几十 MB）
+LIGHT_KEEP = 5                   # 其余是只含索引与正文的轻备份，留五份
 
 # 图片、音视频、压缩包本身已经压过，再 DEFLATE 一遍只花时间不省空间
 # （实测 38 MB 附件：压缩 1.15 秒、38.4 MB → 37.8 MB，只省 1.5%）。
@@ -35,13 +38,19 @@ def backup_dir(root: Path) -> Path:
     return d
 
 
-def create(lib, stamp: str | None = None) -> Path:
-    """导出当前元数据与正文，返回备份文件路径。"""
+def create(lib, stamp: str | None = None, include_attachments: bool = True) -> Path:
+    """导出当前元数据与正文，返回备份文件路径。
+
+    ``include_attachments=False`` 只打包索引、正文与历史版本（约 1 MB），
+    用于高频的每日快照；含附件的完整备份一天做一次就够，否则备份目录会
+    按「每份 38 MB × 保留 7 份」膨胀到两百多 MB。
+    """
     from .store import Library  # 避免循环导入
 
     assert isinstance(lib, Library)
     lib.save()
-    name = PREFIX + (stamp or datetime.now().strftime("%Y%m%d-%H%M%S")) + ".zip"
+    base = stamp or datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = PREFIX + base + (FULL_SUFFIX if include_attachments else "") + ".zip"
     out = backup_dir(lib.root) / name
     fd, name = tempfile.mkstemp(prefix=".hanlin-backup-", suffix=".tmp", dir=out.parent)
     os.close(fd)
@@ -49,10 +58,13 @@ def create(lib, stamp: str | None = None) -> Path:
     try:
         with zipfile.ZipFile(temporary, "w") as z:
             _add(z, lib.json_path, "library.json")
-            for dirname, pattern in (("notes", "*.md"), ("history", "*.json"), ("attachments", "*")):
-                base = lib.root / dirname
-                for file in sorted(base.rglob(pattern)):
-                    if file.is_file() and not file.is_symlink() and file.resolve().is_relative_to(base.resolve()):
+            dirs = [("notes", "*.md"), ("history", "*.json")]
+            if include_attachments:
+                dirs.append(("attachments", "*"))
+            for dirname, pattern in dirs:
+                base_dir = lib.root / dirname
+                for file in sorted(base_dir.rglob(pattern)):
+                    if file.is_file() and not file.is_symlink() and file.resolve().is_relative_to(base_dir.resolve()):
                         _add(z, file, file.relative_to(lib.root).as_posix())
         os.replace(temporary, out)
     finally:
@@ -75,21 +87,38 @@ def list_all(root: Path) -> list[dict]:
                 "name": p.name,
                 "size": st.st_size,
                 "mtime": datetime.fromtimestamp(st.st_mtime),
+                "full": FULL_SUFFIX in p.name,
             }
         )
     return items
 
 
-def prune(root: Path, keep: int = KEEP) -> int:
-    items = list_all(root)
+def prune(root: Path, full_keep: int = FULL_KEEP, light_keep: int = LIGHT_KEEP) -> int:
+    """完整备份与轻备份分开计数，避免几十 MB 的附件快照堆满磁盘。"""
     removed = 0
-    for it in items[keep:]:
+    full_kept = light_kept = 0
+    for it in list_all(root):
+        if it["full"]:
+            if full_kept < full_keep:
+                full_kept += 1
+                continue
+        elif light_kept < light_keep:
+            light_kept += 1
+            continue
         try:
             it["path"].unlink()
             removed += 1
         except OSError:
             pass
     return removed
+
+
+def need_full(root: Path, hours: int = 24) -> bool:
+    """距最近一次含附件的完整备份是否已超过 hours 小时。"""
+    for it in list_all(root):
+        if it["full"]:
+            return (time.time() - it["mtime"].timestamp()) > hours * 3600
+    return True
 
 
 def due(lib, hours: int = 20) -> bool:

@@ -214,7 +214,7 @@ def _schedule_backup(lib) -> None:
     第一次启动多等两秒多。这里先让窗口出来再延后执行；窗口若很快被关掉，退出前
     补做一次，保证当天真的留下备份。
     """
-    from .backup import create
+    from .backup import create, need_full
 
     done = {"value": False}
 
@@ -223,7 +223,9 @@ def _schedule_backup(lib) -> None:
             return
         done["value"] = True
         try:
-            create(lib)
+            # 附件一天打包一次就够；其余时段的每日快照只留索引、正文与历史（约 1 MB），
+            # 否则 38 MB 的附件快照按保留七份算会占掉两百多兆。
+            create(lib, include_attachments=need_full(lib.root))
         except (OSError, ValueError):
             pass
 

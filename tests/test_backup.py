@@ -58,10 +58,14 @@ check("恢复前留了现场备份", len(backup.list_all(root)) >= 2)
 check("笔记仍在", n.id in lib.notes)
 check("主题仍在", t.id in lib.topics)
 
-# 7. 保留份数
+# 7. 轻备份与完整备份分开保留：前者 5 份，后者 2 份
 for i in range(9):
-    backup.create(lib, stamp=f"2020010{i % 9 + 1}-1200{i:02d}")
-check("只保留 7 份", len(backup.list_all(root)) == 7)
+    backup.create(lib, stamp=f"2020010{i % 9 + 1}-1200{i:02d}", include_attachments=False)
+lights = [it for it in backup.list_all(root) if not it["full"]]
+fulls = [it for it in backup.list_all(root) if it["full"]]
+check("轻备份只留 5 份", len(lights) == 5)
+check("完整备份只留 2 份", len(fulls) == 2)
+check("有完整备份时不再需要新的完整备份", not backup.need_full(lib.root))
 
 # 8. 自动备份同时保护附件
 att = lib.root / "attachments"
