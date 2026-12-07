@@ -272,7 +272,7 @@ class InputDialog(FramelessDialog):
     """自绘的单行输入框。"""
 
     def __init__(self, parent, title: str, label: str, text: str = "", placeholder: str = "",
-                 *, normalize=None, invalid_message: str = ""):
+                 *, normalize=None, invalid_message: str = "", password: bool = False):
         super().__init__(parent, title)
         self.value = None
         self._normalize = normalize
@@ -290,6 +290,8 @@ class InputDialog(FramelessDialog):
         self.edit.selectAll()
         if placeholder:
             self.edit.setPlaceholderText(placeholder)
+        if password:
+            self.edit.setEchoMode(QLineEdit.Password)
         self.edit.returnPressed.connect(self._ok)
         lay.addWidget(self.edit)
         self._error = QLabel(invalid_message, objectName="SeriesSettingsError")
@@ -651,53 +653,6 @@ class SettingsDialog(FramelessDialog):
             self.message.show()
             return
         super().accept()
-
-
-class ImportModeDialog(FramelessDialog):
-    """已有数据时选择：合并（只加新的）或替换（清空后导入）。"""
-
-    def __init__(self, parent, note_count: int):
-        super().__init__(parent, "导入笔记包")
-        from PyQt5.QtWidgets import QHBoxLayout
-
-        self.mode: str | None = None
-        self.setFixedSize(604, 320)
-
-        lay = QVBoxLayout(self.body)
-        lay.setContentsMargins(24, 20, 24, 18)
-        lay.setSpacing(14)
-
-        lay.addWidget(QLabel(f"当前库有 {note_count} 条笔记", objectName="ImportSummary"))
-        options = QHBoxLayout()
-        options.setSpacing(12)
-        for mode, title, description, style in (
-            ("merge", "合并导入", "保留当前笔记，加入导出包中的新内容。", "Primary"),
-            ("replace", "替换导入", "备份当前库后，用导出包中的内容整体替换。", "Danger"),
-        ):
-            card = QFrame(objectName="SettingsGroup")
-            content = QVBoxLayout(card)
-            content.setContentsMargins(15, 13, 15, 13)
-            content.setSpacing(8)
-            content.addWidget(QLabel(title, objectName="FieldHeading"))
-            tip = QLabel(description, objectName="FieldLabel")
-            tip.setWordWrap(True)
-            content.addWidget(tip)
-            content.addStretch(1)
-            action = _button("合并" if mode == "merge" else "替换", style)
-            action.clicked.connect(lambda _=False, m=mode: self._pick(m))
-            content.addWidget(action, alignment=Qt.AlignRight)
-            options.addWidget(card, 1)
-        lay.addLayout(options, 1)
-        row = QHBoxLayout()
-        row.addStretch(1)
-        cancel = _button("取消", "Link")
-        cancel.clicked.connect(self.reject)
-        row.addWidget(cancel)
-        lay.addLayout(row)
-
-    def _pick(self, mode: str):
-        self.mode = mode
-        self.accept()
 
 
 class AboutDialog(FramelessDialog):

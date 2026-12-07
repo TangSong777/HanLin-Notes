@@ -46,13 +46,12 @@ import re
 import sys
 
 from ..exporter import (
-    check_export_destination, export_markdown_note, export_output, export_zip, note_markdown,
+    check_export_destination, export_markdown_note, export_output, note_markdown,
 )
 from ..settings import Settings
-from ..importer import import_export
 from ..store import NOTE_TYPES, TYPE_LABELS, Library, Note
 from ..undo import Command, UndoStack
-from .dialogs import DuplicatesDialog, HistoryDialog, ProgressDialog, confirm, error, info
+from .dialogs import DuplicatesDialog, HistoryDialog, confirm, error, info
 from .editor import NoteEditor
 from .theme import C, NOTE_COLORS, apply_theme, color_icon, resolve as resolve_theme
 from .title_bar import (
@@ -81,10 +80,6 @@ GWL_STYLE = -16
 WS_THICKFRAME = 0x00040000
 WINDOW_BORDER = 2
 SWP_RECALCULATE_FRAME = 0x0037  # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
-
-
-class ImportCanceled(Exception):
-    """用户在导入进度条上点了取消。"""
 
 
 class MainWindow(QMainWindow):
@@ -308,12 +303,6 @@ class MainWindow(QMainWindow):
         self.act_redo.triggered.connect(self.redo)
         menu.aboutToShow.connect(self._sync_undo_actions)
         menu.addSeparator()
-        incoming = menu.addMenu("导入")
-        incoming.addAction("笔记包（ZIP）…", self.import_zip)
-        incoming.addAction("笔记包（解压文件夹）…", self.import_folder)
-        outgoing = menu.addMenu("导出")
-        outgoing.addAction("笔记包（ZIP）…", self.export_zip)
-        outgoing.addAction("Markdown 文件夹…", self.export_md_tree)
         menu.addAction("打开数据文件夹", self.open_data_dir)
         menu.addAction("备份与恢复…", self.backup_dialog)
         menu.addSeparator()
@@ -1575,18 +1564,6 @@ class MainWindow(QMainWindow):
             self.note_list.setCurrentRow(0)
 
     # ---------------- 数据操作 ----------------
-    def import_zip(self):
-        path, _ = QFileDialog.getOpenFileName(self, "导入笔记包", "", "笔记包 (*.zip);;所有文件 (*)")
-        if not path:
-            return
-        self._do_import(path)
-
-    def import_folder(self):
-        path = QFileDialog.getExistingDirectory(self, "选择导出文件夹（含 manifest.json）")
-        if not path:
-            return
-        self._do_import(path)
-
     # ---------------- 拖拽导入 ----------------
     TEXT_EXTS = (".md", ".markdown", ".txt")
 
@@ -1594,8 +1571,7 @@ class MainWindow(QMainWindow):
     def _droppable(path: str) -> bool:
         if not path:
             return False
-        low = path.lower()
-        return low.endswith(".zip") or low.endswith(MainWindow.TEXT_EXTS) or Path(path).is_dir()
+        return path.lower().endswith(MainWindow.TEXT_EXTS)
 
     def _has_droppable(self, e) -> bool:
         md = e.mimeData()
@@ -1622,10 +1598,7 @@ class MainWindow(QMainWindow):
                 p = u.toLocalFile()
                 if self._droppable(p):
                     e.acceptProposedAction()
-                    if p.lower().endswith(MainWindow.TEXT_EXTS):
-                        self._import_text_file(p)
-                    else:
-                        self._do_import(p)
+                    self._import_text_file(p)
                     return
         e.ignore()
 
@@ -1675,110 +1648,6 @@ class MainWindow(QMainWindow):
         self._reload_notes(select_id=note.id, animate=True)
         self._open_document()
         self._toast(f"已导入「{note.display_title(self.lib.content(note.id))}」")
-
-    def _do_import(self, path: str):
-        if self.autosync.running():
-            self._toast("后台同步正在运行，请稍后再导入。")
-            return
-        if not self.save_now():
-            return
-        self.autosync.pause()
-        try:
-            self._import_package(path)
-        finally:
-            self.autosync.resume()
-
-    def _import_package(self, path: str):
-        mode = "replace"
-        if self.lib.notes:
-            from .dialogs import ImportModeDialog
-
-            pick = ImportModeDialog(self, len(self.lib.notes))
-            if not pick.exec_() or not pick.mode:
-                return
-            mode = pick.mode
-        dlg = ProgressDialog(self, "导入笔记包", "正在导入…")
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.show()
-        QApplication.processEvents()
-
-        def progress(done: int, total: int):
-            dlg.set_progress(done, total)
-            QApplication.processEvents()
-            if dlg.was_canceled():
-                raise ImportCanceled()
-
-        backup = None
-        try:
-            backup = self._backup_current() if mode == "replace" else None
-            report = import_export(path, self.lib, progress=progress, mode=mode)
-        except ImportCanceled:
-            dlg.close()
-            info(self, "已取消", "导入已取消，原数据已保留。")
-            return
-        except Exception as e:  # noqa: BLE001
-            dlg.close()
-            error(self, "导入失败", f"{e}")
-            return
-        dlg.close()
-        self.editor.set_note(None)
-        self.undo_stack = UndoStack(self.lib)
-        self.refresh_topics()
-        self.select_nav("all")
-        msg = report.summary().split("\n")[0] + "。"
-        if report.skipped:
-            msg += f"\n跳过已存在的笔记 {report.skipped} 条。"
-        if report.deduped:
-            msg += f"\n跳过内容重复的笔记 {report.deduped} 条。"
-        if report.missing_attachments:
-            msg += f"\n有 {len(report.missing_attachments)} 个附件缺失。"
-        if report.warnings:
-            msg += "\n" + "\n".join(report.warnings[:5])
-        if backup:
-            msg += f"\n原数据已备份到：{backup}"
-        info(self, "导入完成", msg)
-
-    def _restore_from_backup(self, bdir: Path | None) -> bool:
-        """导入被取消时把库还原回导入前。"""
-        if not bdir or not bdir.exists():
-            return False
-        import shutil
-
-        try:
-            meta = bdir / "library.json"
-            if meta.exists():
-                shutil.copy2(meta, self.lib.meta_path)
-            for name, real in (("notes", self.lib.notes_dir), ("attachments", self.lib.attachments_dir)):
-                src = bdir / name
-                if not src.exists():
-                    continue
-                if real.exists():
-                    shutil.rmtree(real)
-                shutil.copytree(src, real)
-            self.lib.load()
-            self.editor.set_note(None)
-            self.refresh_topics()
-            self._reload_notes()
-            return True
-        except Exception:
-            return False
-
-    def _backup_current(self) -> Path | None:
-        if not self.lib.notes:
-            return None
-        import time
-
-        bdir = self.lib.root / "backup" / time.strftime("%Y%m%d-%H%M%S")
-        bdir.mkdir(parents=True, exist_ok=True)
-        import shutil
-
-        if self.lib.meta_path.exists():
-            shutil.copy2(self.lib.meta_path, bdir / "library.json")
-        if self.lib.notes_dir.exists():
-            shutil.copytree(self.lib.notes_dir, bdir / "notes")
-        if self.lib.attachments_dir.exists():
-            shutil.copytree(self.lib.attachments_dir, bdir / "attachments")
-        return bdir
 
     def empty_trash(self):
         """回收站里彻底删掉，和手机版一样有二次确认。"""
@@ -1929,25 +1798,6 @@ class MainWindow(QMainWindow):
         n = self.lib.purge_attachments(unused)
         self._toast(f"已清理 {n} 个文件")
 
-    def export_zip(self):
-        if not self.save_now():
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出笔记包", f"HanLin_Notes_Export_{_stamp()}.zip", "ZIP (*.zip)"
-        )
-        if not path:
-            return
-        try:
-            out, counts = export_zip(self.lib, path)
-        except Exception as e:  # noqa: BLE001
-            error(self, "导出失败", str(e))
-            return
-        info(
-            self,
-            "导出完成",
-            f"已导出到：\n{out}\n\n{counts['topics']} 个主题、{counts['documents']} 条笔记、{counts['attachments']} 个附件。",
-        )
-
     def backup_dialog(self):
         from .dialogs import BackupDialog
 
@@ -2070,30 +1920,6 @@ class MainWindow(QMainWindow):
             error(self, "导出失败", f"写入 PDF 时出错。\n{e}")
             return
         self._toast(f"已导出 {out.name}")
-
-    def export_md_tree(self):
-        """导出成「主题/笔记.md + attachments/」，方便交给别的编辑器。"""
-        from ..exporter import export_markdown_tree
-
-        if not self.save_now():
-            return
-        out = QFileDialog.getExistingDirectory(self, "选择导出位置", str(Path.home()))
-        if not out:
-            return
-        try:
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                counts = export_markdown_tree(self.lib, out)
-            finally:
-                QApplication.restoreOverrideCursor()
-        except OSError as e:
-            error(self, "导出失败", str(e))
-            return
-        info(
-            self,
-            "导出完成",
-            f"主题 {counts['topics']} 个、笔记 {counts['notes']} 条、图片 {counts['attachments']} 张。\n\n{out}",
-        )
 
     def set_sort(self, mode: str):
         if mode == getattr(self, "sort_mode", "updated"):

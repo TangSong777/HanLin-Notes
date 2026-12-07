@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from .dialogs import InputDialog, confirm
 from .title_bar import FramelessDialog
 
 DEFAULT_SERVER = "https://sync.yanghanlin.cn"
@@ -152,8 +153,22 @@ class SyncDialog(OperationDialog):
         lay.addWidget(self.pair_fields)
         self.pair_fields.hide()
 
+        self.enc_row = QWidget()
+        enc = QHBoxLayout(self.enc_row)
+        enc.setContentsMargins(0, 0, 0, 0)
+        enc.setSpacing(8)
+        self.enc_state = QLabel("端到端加密：检查中…", objectName="FieldLabel")
+        self.enc_state.setWordWrap(True)
+        enc.addWidget(self.enc_state, 1)
+        self.btn_enc = _button("启用加密", "Plain")
+        self.btn_enc.setAutoDefault(False)
+        self.btn_enc.clicked.connect(self._toggle_encryption)
+        enc.addWidget(self.btn_enc)
+        lay.addWidget(self.enc_row)
+        self._enc_on = False
+
         privacy = QLabel("自动同步间隔 10 分钟，可在设置关闭。切换本地库前会备份正文和附件。"
-                         "服务器可读取同步内容，换机后请重新配对。", objectName="FieldLabel")
+                         "换设备时先配对，再输入同一个同步密码。", objectName="FieldLabel")
         privacy.setWordWrap(True)
         lay.addWidget(privacy)
         lay.addStretch(1)
@@ -165,10 +180,67 @@ class SyncDialog(OperationDialog):
         self.primary.clicked.connect(self._activate)
         footer.addWidget(self.primary)
         lay.addLayout(footer)
-        self.setFixedSize(500, 374)
+        self.setFixedSize(500, 432)
         self.add_edge()
         factory = self._factory()
         self._run(lambda: factory().paired, self._show_state)
+        self._refresh_encryption()
+
+    def _refresh_encryption(self, enabled=None) -> None:
+        if enabled is None:
+            try:
+                enabled = self._factory()().encryption_enabled
+            except Exception:  # noqa: BLE001 - 读不到凭据就按未启用显示
+                enabled = False
+        self._enc_on = bool(enabled)
+        if enabled:
+            self.enc_state.setText("端到端加密：已启用 · 服务器只保存密文")
+            self.btn_enc.setText("关闭加密")
+        else:
+            self.enc_state.setText("端到端加密：未启用 · 服务器能读到笔记内容")
+            self.btn_enc.setText("启用加密")
+
+    def _ask_password(self) -> str | None:
+        from ..crypto import MIN_PASSWORD
+
+        first = InputDialog(self, "设置同步密码", f"同步密码（至少 {MIN_PASSWORD} 位）",
+                            placeholder="换设备同步时输入同一个密码", password=True)
+        if not first.exec_() or not first.value:
+            return None
+        second = InputDialog(self, "确认同步密码", "再输一次", password=True)
+        if not second.exec_() or second.value != first.value:
+            self.detail.setText("两次输入的密码不一致。")
+            return None
+        return first.value
+
+    def _toggle_encryption(self) -> None:
+        if not self.paired:
+            self.detail.setText("先完成配对，再设置端到端加密。")
+            return
+        factory = self._factory()
+        if self._enc_on:
+            if not confirm(self, "关闭端到端加密",
+                           "关闭之后新上传的内容是明文，服务器可以读到。"
+                           "已经传上去的密文不会自动变回明文。", ok_text="仍要关闭"):
+                return
+            try:
+                factory().disable_encryption()
+            except Exception as exc:  # noqa: BLE001
+                self.detail.setText(describe_error(exc))
+                return
+            self._refresh_encryption(False)
+            self.detail.setText("已关闭端到端加密。")
+            return
+        password = self._ask_password()
+        if not password:
+            return
+        try:
+            factory().enable_encryption(password)
+        except Exception as exc:  # noqa: BLE001
+            self.detail.setText(describe_error(exc))
+            return
+        self._refresh_encryption(True)
+        self.detail.setText("已启用端到端加密，下次同步开始上传密文。请记牢这个密码：忘了就解不开云端数据。")
 
     def _factory(self):
         from ..sync import SyncClient, SyncConfig

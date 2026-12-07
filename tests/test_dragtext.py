@@ -67,7 +67,7 @@ check("GBK 也能读", any("国标编码" in lib.content(n.id) for n in lib.note
 
 check("_droppable 认 md", MainWindow._droppable(str(md)))
 check("_droppable 认 txt", MainWindow._droppable(str(txt)))
-check("_droppable 仍认 zip", MainWindow._droppable("x.zip"))
+check("_droppable 不再认 zip", not MainWindow._droppable("x.zip"))
 check("_droppable 不认 exe", not MainWindow._droppable("x.exe"))
 
 shutil.rmtree(tmp, ignore_errors=True)

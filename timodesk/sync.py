@@ -57,6 +57,8 @@ class SyncClient
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ctypes
 import ctypes.wintypes as _wt
 import hashlib
@@ -78,7 +80,9 @@ import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
+
+from .crypto import BlobCipher, CryptoError, derive_key
 
 LOGGER = logging.getLogger("timodesk.sync")
 
@@ -688,15 +692,19 @@ def _as_library_root(value: Any) -> Path | None:
         return None
 
 
-def collect_local_manifest(root: Any) -> dict[str, tuple[str, int]]:
+def collect_local_manifest(root: Any, cipher: BlobCipher | None = None) -> dict[str, tuple[str, int]]:
     """计算本地库的可同步清单：posix 相对路径 -> (sha256, size)。
 
     root 可以是 Library 实例或 Data 目录。用于 status() 判断本地是否领先基线。
+    传入 cipher 时返回加密后的摘要与大小，与服务端清单口径一致。
     """
     library_root = _as_library_root(root)
     root = library_root if library_root is not None else Path(root)
     manifest: dict[str, tuple[str, int]] = {}
     for rel, path in _iter_sync_files(root):
+        if cipher is not None:
+            manifest[rel] = cipher.manifest_entry(rel, path)
+            continue
         size, _mtime = _stat_signature(path)
         manifest[rel] = (_sha256_file(path), size)
     return manifest
@@ -1485,6 +1493,7 @@ class SyncClient:
         library: Any = None,
         *,
         credential_store: CredentialStore | None = None,
+        cipher: BlobCipher | None = None,
     ) -> None:
         if data_dir is not None and library is None and hasattr(data_dir, "save") and hasattr(data_dir, "root"):
             library = data_dir
@@ -1497,9 +1506,14 @@ class SyncClient:
         self.library = library
         self.data_dir = Path(getattr(library, "root")) if library is not None else Path(data_dir)  # type: ignore[arg-type]
         self.credentials = credential_store if credential_store is not None else CredentialStore(config.credential_path)
+        # 端到端加密：有 cipher 时上传的是密文，服务端只见字节。
+        self.cipher = cipher
         self._http = _HttpClient(config)
         self._key = normalize_server_url(config.server_url)
         self._store: dict[str, Any] = self.credentials.load()
+        if self.cipher is None:
+            # 凭据里记着密钥就自动启用加密（自动同步线程无需再问口令）。
+            self.cipher = self._cipher_from_credential()
 
     # -- 凭据视图 ---------------------------------------------------------
 
@@ -1549,6 +1563,50 @@ class SyncClient:
         entry["serverUrl"] = self._key
         self._store[self._key] = entry
         self.credentials.save(self._store)
+
+    # -- 端到端加密 -------------------------------------------------------
+
+    @property
+    def encryption_enabled(self) -> bool:
+        return self.cipher is not None
+
+    def _cipher_from_credential(self) -> BlobCipher | None:
+        value = self.credential.get("encKey")
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            key = base64.b64decode(value.encode("ascii"), validate=True)
+        except (ValueError, binascii.Error):
+            LOGGER.warning("凭据里的加密密钥无法解析，按未加密处理")
+            return None
+        try:
+            return BlobCipher(key)
+        except CryptoError as exc:
+            LOGGER.warning("凭据里的加密密钥不可用：%s", exc)
+            return None
+
+    def enable_encryption(self, password: str) -> None:
+        """给本设备启用端到端加密。
+
+        要求云端还没有任何提交：已有明文提交的链不能中途改成密文，否则老提交
+        拉下来就是明文、新提交是密文，同一份数据两种形态混在一起。
+        """
+        if not self.paired:
+            raise SyncError("请先配对，再启用端到端加密", code="not_paired")
+        if self.base_commit:
+            raise SyncError(
+                "云端已经有提交，不能再切换加密方式。请让云端从空库重新开始，或先联系管理员清理数据",
+                code="encrypt_remote_not_empty",
+            )
+        key = derive_key(password)
+        self._update_credential({"encKey": base64.b64encode(key).decode("ascii")})
+        self.cipher = BlobCipher(key)
+
+    def disable_encryption(self) -> None:
+        if self.cipher is None:
+            return
+        self._update_credential({"encKey": ""})
+        self.cipher = None
 
     def _require_token(self) -> str:
         token = self.token
@@ -1772,7 +1830,7 @@ class SyncClient:
         if not self.data_dir.is_dir() or not (self.data_dir / SYNC_FILE).is_file():
             return None
         try:
-            return collect_local_manifest(self.data_dir)
+            return collect_local_manifest(self.data_dir, cipher=self.cipher)
         except SyncError:
             return None
 
@@ -1781,6 +1839,27 @@ class SyncClient:
         if local is None:
             return False
         return _manifest_matches(local, files)
+
+    def _encrypt_snapshot(self, snapshot: Snapshot) -> Snapshot:
+        """把快照目录里的明文原地换成密文，并重算清单摘要。
+
+        只在上传前调用：本地校验（library.json 结构、去重）都在明文阶段完成，
+        换完之后 stage 里就是将要上传的字节，服务端拿到的只有密文。
+        """
+        cipher = self.cipher
+        if cipher is None:
+            return snapshot
+        entries: list[SnapshotEntry] = []
+        for entry in snapshot.entries:
+            target = _safe_join(snapshot.root, entry.path)
+            try:
+                blob, sha, size = cipher.encrypted(entry.path, target)
+                target.write_bytes(blob)
+            except OSError as exc:
+                raise SyncError(f"加密快照文件失败：{entry.path}（{exc}）", code="encrypt_failed") from exc
+            entries.append(SnapshotEntry(path=entry.path, sha256=sha, size=size))
+        snapshot.entries = tuple(sorted(entries, key=lambda item: item.path))
+        return snapshot
 
 
 # --- 以下：SyncClient push / pull / 恢复 ---
@@ -1806,9 +1885,11 @@ class SyncClient:
             try:
                 manifest = snapshot.manifest()
                 self._check_manifest(manifest)
-                findings = find_unsafe_content(snapshot.root)
-                if findings:
-                    raise UnsafeLibraryError(findings)
+                if self.cipher is None:
+                    # 明文上传才需要拦密码；密文上传时服务器看不到内容。
+                    findings = find_unsafe_content(snapshot.root)
+                    if findings:
+                        raise UnsafeLibraryError(findings)
                 library = self._validate_staged_library(snapshot.root, manifest)
                 count = _deduplicate_notes(snapshot.root, library, {item["path"]: item["sha256"] for item in manifest})
                 if count:
@@ -1818,6 +1899,10 @@ class SyncClient:
                         if entry.path == SYNC_FILE else entry for entry in snapshot.entries
                     )
                     manifest = snapshot.manifest()
+                if self.cipher is not None:
+                    snapshot = self._encrypt_snapshot(snapshot)
+                    manifest = snapshot.manifest()
+                    self._check_manifest(manifest)
                 parent = self.base_commit
                 version_note = str(note)[:500] if note else ""
                 seed = json.dumps([self.device_id, parent, manifest, version_note], ensure_ascii=False, separators=(",", ":"))
@@ -2032,6 +2117,8 @@ class SyncClient:
             stage = self._stage_dir()
             try:
                 downloaded = self._download_commit(stage, files, token)
+                if self.cipher is not None:
+                    self.cipher.decrypt_tree(stage, [str(item.get("path")) for item in files])
                 library = self._validate_staged_library(stage, files)
                 count = _deduplicate_notes(stage, library, {item["path"]: item["sha256"] for item in files})
                 if count:

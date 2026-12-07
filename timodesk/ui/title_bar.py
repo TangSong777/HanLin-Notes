@@ -15,7 +15,6 @@ from PyQt5.QtGui import (
     QIcon,
     QPainter,
     QPainterPath,
-    QPen,
     QRegion,
 )
 from PyQt5.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget

@@ -1,4 +1,4 @@
-"""把 ZIP / 文件夹拖到主窗口即可导入。"""
+"""拖拽：只接受 .md / .markdown / .txt；笔记包与文件夹不再被接受。"""
 import shutil
 import sys
 from pathlib import Path
@@ -21,8 +21,7 @@ for d in ("worklib_drop_src", "worklib_drop"):
 
 src = Library("worklib_drop_src").load()
 t = src.add_topic("拖拽")
-src.add_note(t.id, "note", content="拖进来的笔记")
-src.add_note(t.id, "note", content="第二条")
+src.add_note(t.id, "note", content="x")
 src.save()
 zip_path, _ = export_zip(src, "worklib_drop_src/out.zip")
 
@@ -47,39 +46,36 @@ def mime_for(path):
 
 
 # 1. 可拖拽判定
-check("zip 可拖", win._droppable(str(zip_path)))
-check("目录可拖", win._droppable("worklib_drop_src"))
-check("txt 不可拖", not win._droppable("timodesk/app.py"))
+check("zip 不再可拖", not win._droppable(str(zip_path)))
+check("目录不再可拖", not win._droppable("worklib_drop_src"))
+check("md 可拖", win._droppable("README.md"))
 
-# 2. dragEnter 接受 zip
+# 2. dragEnter 拒绝 zip
 md1 = mime_for(zip_path)
 ev = QDragEnterEvent(QPoint(40, 40), Qt.CopyAction, md1, Qt.LeftButton, Qt.NoModifier)
 QApplication.sendEvent(win, ev)
-check("zip 被接受", ev.isAccepted())
+check("zip 被拒绝", not ev.isAccepted())
 
-# 3. 非 zip 不接受
-md2 = mime_for("timodesk/app.py")
+# 3. 准备一个真正要拖入的 markdown
+tmp = Path("worklib_drop/拖进来的笔记.md")
+tmp.parent.mkdir(parents=True, exist_ok=True)
+tmp.write_text("# 拖进来的标题\n\n正文内容", encoding="utf-8")
+
+md2 = mime_for(tmp)
 ev2 = QDragEnterEvent(QPoint(40, 40), Qt.CopyAction, md2, Qt.LeftButton, Qt.NoModifier)
 QApplication.sendEvent(win, ev2)
-check("普通文件不被接受", not ev2.isAccepted())
+check("md 被接受", ev2.isAccepted())
 
-# 4. drop 触发导入（拦截 _do_import 避免弹窗）
-called = {}
-win._do_import = lambda p: called.setdefault("path", p)
-md3 = mime_for(zip_path)
+# 4. drop 后变成一条文章
+md3 = mime_for(tmp)
 ev3 = QDropEvent(QPoint(40, 40), Qt.CopyAction, md3, Qt.LeftButton, Qt.NoModifier)
 QApplication.sendEvent(win, ev3)
-check("drop 触发导入", called.get("path") and called["path"].endswith("out.zip"))
+QApplication.processEvents()
 
-# 5. 真正导入一次验证数据
-win._do_import = lambda p: called.setdefault("real", p)
-from timodesk.importer import import_export
-
-r = import_export(zip_path, lib, mode="replace")
-win.refresh_topics()
-win._reload_notes()
-check("导入 2 条", r.notes == 2 and len(lib.notes) == 2)
-check("界面列表已刷新", win.note_list.count() == 2)
+check("drop 后新增 1 条", len(lib.notes) == 1)
+n = next(iter(lib.notes.values())) if lib.notes else None
+check("首行成了标题", bool(n) and n.type == "article" and n.title == "拖进来的标题")
+check("正文不含标题行", bool(n) and lib.content(n.id).strip() == "正文内容")
 
 print(f"\n{ok}/{total} PASS")
 sys.exit(0 if ok == total else 1)

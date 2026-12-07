@@ -41,7 +41,6 @@ cases = [
     ("提醒框(ISO)", lambda: D.ReminderDialog(None, n.remind_at)),
     ("提醒框(空)", lambda: D.ReminderDialog(None, None)),
     ("备份框", lambda: D.BackupDialog(None, lib)),
-    ("导入模式框", lambda: D.ImportModeDialog(None, 1005)),
     ("关于框", lambda: D.AboutDialog(None, lib, "0.4.0")),
     ("输入框", lambda: D.InputDialog(None, "新建主题", "名称")),
 ]
