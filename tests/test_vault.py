@@ -110,6 +110,27 @@ check("正文回到明文", "改过的内容" in (ROOT / "notes" / f"{note.id}.m
 # 短口令
 expect_error("口令太短被拒", lambda: Vault(ROOT).init("short"))
 
+print("\n== 重复开启加密要被拒 ==")
+AGAIN = Path("worklib_vault_again")
+shutil.rmtree(AGAIN, ignore_errors=True)
+AGAIN.mkdir()
+seed = Library(AGAIN).load()
+seed.add_note(seed.add_topic("x").id, "note", "正文")
+seed.save()
+v_again = Vault(AGAIN)
+v_again.init("first-pass-2026")
+before = (AGAIN / "library.json").read_bytes()
+try:
+    Vault(AGAIN).init("second-pass-2027")
+    check("二次 init 被拒", False)
+except VaultError as exc:
+    check("二次 init 被拒", "已经加密" in str(exc))
+check("被拒后密文没被二次加密", (AGAIN / "library.json").read_bytes() == before)
+v_again.lock()
+v_again.unlock("first-pass-2026")
+check("原口令仍能打开", "notes" in v_again.read_text(AGAIN / "library.json"))
+shutil.rmtree(AGAIN, ignore_errors=True)
+
 shutil.rmtree(ROOT, ignore_errors=True)
 print()
 print(f"{len(failures)} 项失败" if failures else "全部通过")

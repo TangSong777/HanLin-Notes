@@ -564,6 +564,56 @@ class Library:
             self.save()
         return changed
 
+    def sealed_password_count(self) -> int:
+        """有多少条密码已经是密文。"""
+        from .secrets import PREFIX as SEALED_PREFIX
+
+        return sum(
+            1
+            for note in self.notes.values()
+            if note.password and note.password.startswith(SEALED_PREFIX)
+        )
+
+    def rekey_passwords(self, vault, old_password: str, new_password: str) -> int:
+        """换解析密码：先把能解的密文解成明文，换完密钥再重新加密。
+
+        少了这一步，旧密文在换密钥之后就永久解不开了（AES-GCM 的密钥由口令派生）。
+        """
+        from .secrets import PREFIX as SEALED_PREFIX
+        from .secrets import SecretError as _SecretError
+
+        if not vault.verify(old_password) or not vault.unlock(old_password):
+            raise _SecretError("原解析密码不对。")
+
+        plain: dict[str, str] = {}
+        for note_id, note in list(self.notes.items()):
+            if note.password_plain:
+                plain[note_id] = note.password_plain
+            elif not note.password:
+                continue
+            elif note.password.startswith(SEALED_PREFIX):
+                try:
+                    plain[note_id] = vault.unseal(note.password, note_id)
+                except _SecretError:
+                    # 解不开的那条保持原样，别在换密码的时候把它变成空密码
+                    continue
+            else:
+                plain[note_id] = note.password
+
+        vault.change_password(old_password, new_password)
+
+        count = 0
+        for note_id, text in plain.items():
+            note = self.notes.get(note_id)
+            if note is None:
+                continue
+            note.password = vault.seal(text, note_id)
+            note.password_plain = text
+            count += 1
+        if count:
+            self.save()
+        return count
+
     def plaintext_password_count(self) -> int:
         """还有多少条密码是明文（既不是空、也不是密文、也没在内存里解锁）。"""
         count = 0
@@ -571,6 +621,23 @@ class Library:
             value = note.password
             if value and not value.startswith("HLP1:"):
                 count += 1
+        return count
+
+    def drop_sealed_passwords(self) -> int:
+        """清空所有已加密的密码（忘了解析密码时的救命通道）。
+
+        返回清掉几条。正文、账号名、备注都不动——只有密码本身没了。
+        """
+        from .secrets import PREFIX as SEALED_PREFIX
+
+        count = 0
+        for note in self.notes.values():
+            if note.password and note.password.startswith(SEALED_PREFIX):
+                note.password = ""
+                count += 1
+            note.password_plain = ""
+        if count:
+            self.save()
         return count
 
     def set_note_password(self, note_id: str, plain: str, vault) -> None:

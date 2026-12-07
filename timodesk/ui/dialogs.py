@@ -355,6 +355,9 @@ class VaultDialog(FramelessDialog):
         super().__init__(parent, titles.get(mode, "解析密码"))
         self.vault = vault
         self.mode = mode
+        # 修改模式：只校验旧口令，换密钥由调用方在重加密之后做
+        self.old_password = ""
+        self.new_password = ""
         lay = QVBoxLayout(self.body)
         lay.setContentsMargins(24, 18, 24, 18)
         lay.setSpacing(10)
@@ -441,7 +444,14 @@ class VaultDialog(FramelessDialog):
                 if new != self.confirm_edit.text():
                     self._fail("两次输入不一致。")
                     return
-                self.vault.change_password(self.old_edit.text(), new)
+                old = self.old_edit.text()
+                if not self.vault.verify(old):
+                    self._fail("原解析密码不对，再试一次。")
+                    return
+                # 换密钥本身交给调用方：它要先拿旧密钥把已有密文解出来，
+                # 换完再重新加密，否则旧密文就永久解不开了。
+                self.old_password = old
+                self.new_password = new
         except SecretError as exc:
             self._fail(str(exc))
             return

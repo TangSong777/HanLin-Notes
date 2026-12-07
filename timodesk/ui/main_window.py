@@ -48,7 +48,7 @@ import sys
 from ..exporter import (
     check_export_destination, export_markdown_note, export_output, note_markdown,
 )
-from ..secrets import current_vault
+from ..secrets import SecretError, current_vault
 from ..settings import Settings
 from ..store import NOTE_TYPES, TYPE_LABELS, Library, Note
 from ..undo import Command, UndoStack
@@ -373,28 +373,100 @@ class MainWindow(QMainWindow):
             f"{count} 个文件已经加密。下次启动要先输入解析密码才能打开。",
         )
 
-    def vault_settings(self):
-        """解析密码：设置 / 修改 / 立即把明文密码加密。"""
+    def reset_vault(self):
+        """忘了解析密码：清掉已加密的密码，重新设一个新口令。"""
         vault = current_vault()
         if vault is None:
             error(self, "密码模块没准备好", "重启程序再试。")
             return
-        plaintext = self.lib.plaintext_password_count()
         if not vault.enabled:
-            mode = VaultDialog.MODE_CREATE
-            reason = "设一个解析密码，之后查看账号密码时要输入它。"
+            info(self, "还没设过解析密码", "先用「账号密码保护…」设一个。")
+            return
+        sealed = self.lib.sealed_password_count()
+        if not sealed:
+            if not confirm(
+                self,
+                "重置解析密码",
+                "库里没有需要解开的密码。重置只会清掉记录，之后可以设一个新口令。继续？",
+            ):
+                return
         else:
-            mode = VaultDialog.MODE_CHANGE
-            reason = "改解析密码。改之前要先输一次当前的；改完旧密文就解不开了。"
-            if plaintext:
-                reason += f"\n库里还有 {plaintext} 条明文密码，改完会一并加密。"
-        dlg = VaultDialog(self, vault, mode, reason=reason)
+            if not confirm(
+                self,
+                "重置解析密码",
+                f"这会清空 {sealed} 条已加密的密码，而且清掉之后再也找不回来"
+                "（笔记正文、账号名、备注都不受影响）。只有在忘记解析密码时才该这么做。继续吗？",
+                ok_text="清空并重设",
+                danger=True,
+            ):
+                return
+
+        vault.forget()
+        dropped = self.lib.drop_sealed_passwords()
+        self._reload_notes()
+
+        dlg = VaultDialog(
+            self,
+            vault,
+            VaultDialog.MODE_CREATE,
+            reason="已经清掉旧口令。设一个新的解析密码，之后查看账号密码时要用它。",
+        )
+        if dlg.exec_() != QDialog.Accepted:
+            info(
+                self,
+                "解析密码已清掉",
+                f"清掉了 {dropped} 条密码，暂时没有口令保护。回到「账号密码保护…」可以再设。",
+            )
+            return
+        self.lib.seal_passwords(vault)
+        info(self, "已重新设置", f"清掉 {dropped} 条旧密码，新的解析密码已经生效。")
+
+    def vault_settings(self):
+        """解析密码：首次设置，或修改（修改会把已有密文一起重新加密）。"""
+        vault = current_vault()
+        if vault is None:
+            error(self, "密码模块没准备好", "重启程序再试。")
+            return
+
+        if not vault.enabled:
+            dlg = VaultDialog(
+                self,
+                vault,
+                VaultDialog.MODE_CREATE,
+                reason="设一个解析密码，之后查看账号密码时要输入它。",
+            )
+            if dlg.exec_() != QDialog.Accepted:
+                return
+            changed = self.lib.seal_passwords(vault)
+            if changed:
+                self._reload_notes()
+                info(self, "已经加密", f"{changed} 条账号密码改成密文保存了。")
+            else:
+                info(self, "已保存", "解析密码已设置。")
+            return
+
+        sealed = self.lib.sealed_password_count()
+        plaintext = self.lib.plaintext_password_count()
+        reason = "改解析密码。改之前要先输一次当前的。"
+        if sealed:
+            reason += f"\n库里 {sealed} 条密码会用新密码重新加密，不会丢。"
+        if plaintext:
+            reason += f"\n另有 {plaintext} 条还是明文，会一并加密。"
+
+        dlg = VaultDialog(self, vault, VaultDialog.MODE_CHANGE, reason=reason)
         if dlg.exec_() != QDialog.Accepted:
             return
-        changed = self.lib.seal_passwords(vault)
-        if changed:
-            self._reload_notes()
-            info(self, "已经加密", f"{changed} 条账号密码改成密文保存了。")
+
+        try:
+            with self._wait_cursor():
+                count = self.lib.rekey_passwords(vault, dlg.old_password, dlg.new_password)
+        except SecretError as exc:
+            error(self, "没改成", str(exc))
+            return
+
+        self._reload_notes()
+        if count:
+            info(self, "已保存", f"解析密码已更新，{count} 条密码重新加密了。")
         else:
             info(self, "已保存", "解析密码已更新。")
 
@@ -410,6 +482,7 @@ class MainWindow(QMainWindow):
         menu.addAction("打开数据文件夹", self.open_data_dir)
         menu.addAction("备份与恢复…", self.backup_dialog)
         menu.addAction("账号密码保护…", self.vault_settings)
+        menu.addAction("重置解析密码（忘记口令时用）…", self.reset_vault)
         menu.addAction("整库加密…", self.data_vault_settings)
         menu.addSeparator()
         maintenance = menu.addMenu("整理数据")

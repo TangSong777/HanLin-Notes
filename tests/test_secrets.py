@@ -134,5 +134,82 @@ lib.save()
 hits = find_unsafe_content(lib)
 check("明文会被拦下", any(h.get("field", "").endswith("password") for h in hits))
 
+def _rekey_rejected(lib, vault):
+    try:
+        lib.rekey_passwords(vault, "wrong-password", "another-pass-2028")
+    except SecretError:
+        return True
+    return False
+
+
+print("\n== 换解析密码：旧密文要跟着重加密 ==")
+work2 = Path("worklib_rekey")
+shutil.rmtree(work2, ignore_errors=True)
+work2.mkdir()
+lib2 = Library(work2).load()
+topic2 = lib2.add_topic("账号")
+r1 = lib2.add_note(topic2.id, "account", "", title="r1")
+r2 = lib2.add_note(topic2.id, "account", "", title="r2")
+empty = lib2.add_note(topic2.id, "account", "", title="空")
+vault_a = SecretVault(Settings(work2))
+vault_a.set_password("first-pass-2026")
+use_vault(vault_a)
+lib2.notes[r1.id].password = vault_a.seal("RA1!", r1.id)
+lib2.notes[r2.id].password = vault_a.seal("RB2@", r2.id)
+lib2.save()
+check("换密前能解开", vault_a.unseal(lib2.notes[r1.id].password, r1.id) == "RA1!")
+
+# 一条用别的密钥加密的密文（模拟早期版本/别处导入），换密时不能把它清空
+alien = SecretVault(Settings(work2 / "other"))
+alien.set_password("someone-else-pw")
+lib2.notes[r2.id].password = alien.seal("RB2@", r2.id)
+lib2.save()
+
+count = lib2.rekey_passwords(vault_a, "first-pass-2026", "second-pass-2027")
+print(f"   （实际重加密 {count} 条）")
+check("重加密了 1 条（解不开的那条不碰）", count == 1)
+
+vault_b = SecretVault(Settings(work2))
+check("新口令可用", vault_b.verify("second-pass-2027"))
+check("旧口令失效", not vault_b.verify("first-pass-2026"))
+vault_b.unlock("second-pass-2027")
+reloaded = Library(work2).load()
+check("换密后旧密文仍能解出新口令", vault_b.unseal(reloaded.notes[r1.id].password, r1.id) == "RA1!")
+check("解不开的那条保持原样（不丢）", looks_sealed(reloaded.notes[r2.id].password))
+check("空密码仍是空", reloaded.notes[empty.id].password == "")
+raw2 = (work2 / "library.json").read_text(encoding="utf-8")
+check("落盘没有明文", "RA1!" not in raw2)
+check("错口令换密被拒", _rekey_rejected(lib2, vault_b))
+shutil.rmtree(work2, ignore_errors=True)
+
+print("\n== 忘记口令的救命通道：清掉密文、重设口令 ==")
+work3 = Path("worklib_reset")
+shutil.rmtree(work3, ignore_errors=True)
+work3.mkdir()
+lib3 = Library(work3).load()
+t3 = lib3.add_topic("账号")
+c1 = lib3.add_note(t3.id, "account", "", title="c1")
+c1.account = "keep-me@example.com"
+c1.remark = "备注留着"
+vault_c = SecretVault(Settings(work3))
+vault_c.set_password("forgotten-pass-2026")
+use_vault(vault_c)
+lib3.notes[c1.id].password = vault_c.seal("C1secret", c1.id)
+lib3.save()
+check("有 1 条密文", lib3.sealed_password_count() == 1)
+
+vault_c.forget()
+check("forget 后不再启用", not vault_c.enabled)
+dropped = lib3.drop_sealed_passwords()
+check("清掉 1 条", dropped == 1)
+check("密码已空", lib3.notes[c1.id].password == "")
+check("账号名还在", lib3.notes[c1.id].account == "keep-me@example.com")
+check("备注还在", lib3.notes[c1.id].remark == "备注留着")
+check("没有残留密文", lib3.sealed_password_count() == 0)
+reloaded3 = Library(work3).load()
+check("落盘也没有残留", reloaded3.notes[c1.id].password == "")
+check("清完仍可重新设口令", SecretVault(Settings(work3)).set_password("fresh-pass-2027") is None)
+shutil.rmtree(work3, ignore_errors=True)
+
 print(f"\n{ok}/{total} PASS")
 sys.exit(0 if ok == total else 1)
