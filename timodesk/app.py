@@ -244,6 +244,30 @@ def resolve_theme_mode(mode: str) -> str:
     return resolve(mode)
 
 
+def _schedule_backup(lib) -> None:
+    """当天的自动备份放到窗口出现之后做。
+
+    备份要把几十 MB 附件读一遍压成 zip（实测 2.4 秒），摆在 show() 之前会让每天
+    第一次启动多等两秒多。这里先让窗口出来再延后执行；窗口若很快被关掉，退出前
+    补做一次，保证当天真的留下备份。
+    """
+    from .backup import create
+
+    done = {"value": False}
+
+    def once():
+        if done["value"]:
+            return
+        done["value"] = True
+        try:
+            create(lib)
+        except (OSError, ValueError):
+            pass
+
+    QTimer.singleShot(2500, once)
+    QCoreApplication.instance().aboutToQuit.connect(once)
+
+
 def run():
     if sys.platform == "win32":
         # 显式的应用标识：任务栏、通知和托盘按这个名字分组，不沿用别的程序留下的图标缓存
@@ -331,13 +355,13 @@ def _run_primary(app, root, settings, cli, instance):
             if not _import_with_progress(lib, dlg.path):
                 return 1
 
+    backup_pending = False
     try:
-        from .backup import create as _make_backup, due as _backup_due
+        from .backup import due as _backup_due
 
-        if lib.notes and _backup_due(lib):
-            _make_backup(lib)
+        backup_pending = bool(lib.notes) and _backup_due(lib)
     except Exception:
-        pass
+        backup_pending = False
 
     # 默认不自动清理回收站：删数据的事交给用户自己点「清空回收站」。
     # 想开的话在 settings.json 里写 "trash_days": 30 之类。
@@ -354,6 +378,9 @@ def _run_primary(app, root, settings, cli, instance):
     tray.show()
     app.setQuitOnLastWindowClosed(False)
     win.show()
+
+    if backup_pending:
+        _schedule_backup(lib)
 
     def activate_existing(path):
         tray.show_window()

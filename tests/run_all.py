@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+REAL_PLATFORM_TESTS = {"test_pdf.py"}
 
 
 def main() -> int:
@@ -33,16 +34,22 @@ def main() -> int:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # 测试会连着建几十个主窗口，走离屏平台就不再往屏幕上闪。
+    # 需要真实渲染的（PDF 尺寸断言依赖字体）单独退回真实平台。
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
     bad: list[str] = []
     for f in files:
         command = [sys.executable, str(f)]
         if f.name == "test_portable.py":
             command.append(str(args.portable.resolve()))
+        run_env = dict(env)
+        if f.name in REAL_PLATFORM_TESTS:
+            run_env.pop("QT_QPA_PLATFORM", None)
         try:
             r = subprocess.run(
                 command,
                 cwd=str(ROOT),
-                env=env,
+                env=run_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
