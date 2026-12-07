@@ -757,7 +757,7 @@ class NoteEditor(QWidget):
         self.btn_pw_view = QToolButton()
         self.btn_pw_view.setText("查看")
         self.btn_pw_view.setToolTip("输入解析密码后显示明文")
-        self.btn_pw_view.clicked.connect(self._view_password)
+        self.btn_pw_view.clicked.connect(self._toggle_pw_view)
         pw_row.addWidget(self.btn_pw_view)
         self.btn_pw_edit = QToolButton()
         self.btn_pw_edit.setText("设置")
@@ -861,9 +861,22 @@ class NoteEditor(QWidget):
             return False
         return vault.unlocked
 
+    def _toggle_pw_view(self):
+        """按钮在「查看 / 隐藏」之间来回切。
+
+        这个按钮的文字会变，但点击目标只能有一个入口，否则显示态点「隐藏」
+        又走回 _view_password（表现得像没反应）。
+        """
+        if self._pw_state == "shown":
+            self._hide_password()
+        else:
+            self._view_password()
+
     def _view_password(self):
         n = self.note
         if n is None or n.type != "account":
+            return
+        if self._pw_state == "shown":
             return
         if not n.password:
             self._edit_password()
