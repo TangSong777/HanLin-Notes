@@ -4,6 +4,14 @@
 > 发版时整本读完，逐条核对是否已写进 `CHANGELOG.md`，然后清空本文件。
 > 只写事实，不写推理过程。历史条目不要回头修改。
 
+## 2026-12-07 — 备份要带上解析密码的校验值
+
+- `backup.create()` 现在把 `settings.json` 一起打包：`vault_verify` 存在里面，缺了它换台机器恢复备份后 `HLP1:` 密文就变成解不开的死数据。
+- `backup.restore()` 补回 `vault_*` 校验值（目标已有自己的解析密码时不覆盖），用户恢复备份后仍能用自己的密码查看账号密码。
+- `backup.restore()` 修一个真 bug：备份来自未加密时期时，目标残留的 `vault.json` 会把明文当密文解；现在清单跟着备份走（有就覆盖、没有就删掉）。
+- `dialogs.BackupDialog._restore()` 恢复后重建进程内的 `SecretVault`，界面不会误判「还没设过解析密码」。
+- `tests/test_backup.py` 12 → 26 项（备份含 settings/密文、换库恢复带回校验值、已有校验值不被覆盖、未加密备份恢复到加密库）。
+
 ## 2026-12-07 — 加密方式对不上时给出能照做的提示
 
 - `sync.py` 新增 `_decrypt_or_explain()`：`pull()`/`merge_remote()` 下载后先核对暂存库是密文还是明文，对不上就抛带 `code` 的 `SyncError`（`remote_encrypted` / `remote_plaintext` / `decrypt_failed`），文案直接说该去设置里做什么，不再掉到「library.json 无法解析」。

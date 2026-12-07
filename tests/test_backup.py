@@ -75,6 +75,60 @@ p2 = backup.create(lib, stamp="20301231-235959")
 with __import__("zipfile").ZipFile(p2) as archive:
     check("备份保留原始附件字节", archive.read("attachments/x.jpg") == b"fake")
 
-# 9. 清空新加的
+# 9. 备份要带上解析密码的校验值（否则换机器恢复后 HLP1: 密文解不开）
+from timodesk.secrets import SecretVault
+from timodesk.settings import Settings
+
+settings = Settings(lib.root)
+vault = SecretVault(settings)
+vault.set_password("backup-pass-2026")
+acc = lib.add_note(t.id, "account", content="")
+acc.account = "user@example.com"
+lib.set_note_password(acc.id, "s3cret", vault)
+lib.save()
+
+p3 = backup.create(lib, stamp="20310101-010101")
+with __import__("zipfile").ZipFile(p3) as archive:
+    names = set(archive.namelist())
+    sealed = b"HLP1:" in archive.read("library.json")
+check("备份里有 settings.json", "settings.json" in names)
+check("备份里有密文 password", sealed)
+
+# 10. 恢复到「没有解析密码校验值」的库：校验值要跟着回来
+fresh = Path("worklib_backup_fresh")
+shutil.rmtree(fresh, ignore_errors=True)
+lib2 = Library(fresh).load()
+backup.restore(lib2, p3)
+carried = Settings(fresh)
+check("恢复后带回 vault_verify", bool(carried.get("vault_verify")))
+vault2 = SecretVault(carried)
+check("恢复后原密码能解锁", vault2.unlock("backup-pass-2026"))
+restored = lib2.load()
+note2 = next(n for n in restored.notes.values() if n.type == "account")
+check("恢复后密码能解回明文", vault2.unseal(note2.password, note2.id) == "s3cret")
+
+# 11. 目标已有自己的解析密码时不覆盖
+Settings(fresh).set("vault_verify", "keep-me")
+backup.restore(lib2, p3)
+check("已有的 vault_verify 不被覆盖", Settings(fresh).get("vault_verify") == "keep-me")
+
+# 12. 未加密的备份恢复到加密库：清单要去掉，否则正文解不开
+py = backup.create(lib, stamp="20310202-020202")
+enc = Path("worklib_backup_enc")
+shutil.rmtree(enc, ignore_errors=True)
+lib3 = Library(enc).load()
+t3 = lib3.add_topic("加密测试")
+lib3.add_note(t3.id, "note", content="明文内容")
+lib3.save()
+from timodesk.vault import Vault as DataVault
+DataVault(enc).init("data-vault-pass")
+check("加密后清单存在", (enc / "vault.json").is_file())
+backup.restore(lib3, py)
+check("未加密备份恢复后清单被清掉", not (enc / "vault.json").exists())
+lib3.load()
+bodies = [(lib3.content(x.id) or "").strip() for x in lib3.notes.values()]
+check("恢复后库能正常读", bool(bodies) and any(bodies))
+
+# 13. 清空新加的
 print(f"\n{ok}/{total} PASS")
 sys.exit(0 if ok == total else 1)

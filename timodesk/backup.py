@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -58,6 +59,11 @@ def create(lib, stamp: str | None = None, include_attachments: bool = True) -> P
     try:
         with zipfile.ZipFile(temporary, "w") as z:
             _add(z, lib.json_path, "library.json")
+            # 解析密码的校验值存在 settings.json 里；不带它，换台机器恢复备份
+            # 之后 HLP1: 密文就再也解不开了
+            settings_path = lib.root / "settings.json"
+            if settings_path.is_file():
+                _add(z, settings_path, "settings.json")
             # 开了整库加密时，清单没有口令解不开，必须一起备份
             manifest = lib.root / "vault.json"
             if manifest.is_file():
@@ -133,6 +139,40 @@ def due(lib, hours: int = 20) -> bool:
     return (time.time() - items[0]["mtime"].timestamp()) > hours * 3600
 
 
+def _carry_vault_settings(target: Path, source: Path) -> None:
+    """把备份里的解析密码校验值带到目标库，只在目标还没有的时候。
+
+    校验值（``vault_verify`` / ``vault_min_length``）存在 ``settings.json``，
+    它决定「这个库设过解析密码」以及「密码对不对」。缺了它，``HLP1:`` 密文
+    就变成解不开的死数据。只补 ``vault_`` 开头的键，用户的窗口位置、主题、
+    排序等偏好不受影响。
+    """
+    try:
+        incoming = json.loads(source.read_text("utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(incoming, dict):
+        return
+    wanted = {k: v for k, v in incoming.items() if k.startswith("vault_")}
+    if not wanted:
+        return
+    try:
+        current = json.loads(target.read_text("utf-8"))
+    except (OSError, ValueError):
+        current = {}
+    if not isinstance(current, dict):
+        current = {}
+    if any(key in current for key in wanted):
+        return   # 目标已经有自己的解析密码，不能覆盖
+    current.update(wanted)
+    try:
+        target.write_text(
+            json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
 def restore(lib, src: Path) -> None:
     """用备份覆盖当前库；覆盖前先给现状也留一份。"""
     create(lib, stamp=datetime.now().strftime("%Y%m%d-%H%M%S") + "-before-restore")
@@ -147,11 +187,16 @@ def restore(lib, src: Path) -> None:
         libjson = tmp / "library.json"
         if not libjson.exists():
             raise ValueError("备份里没有 library.json")
-        # 备份若来自加密库，清单也要一起还原，否则正文解不开
+        # 清单跟着备份走：加密库的备份要还原清单，未加密的备份则必须把
+        # 目标残留的旧清单去掉，否则会拿旧清单去解新写入的明文
         src_manifest = tmp / "vault.json"
+        target_manifest = lib.root / "vault.json"
         if src_manifest.exists():
-            shutil.copy2(src_manifest, lib.root / "vault.json")
-            lib.vault = type(lib.vault)(lib.root)
+            shutil.copy2(src_manifest, target_manifest)
+        else:
+            target_manifest.unlink(missing_ok=True)
+        lib.vault = type(lib.vault)(lib.root)
+        _carry_vault_settings(lib.root / "settings.json", tmp / "settings.json")
         notes = lib.root / "notes"
         if notes.exists():
             shutil.rmtree(notes)

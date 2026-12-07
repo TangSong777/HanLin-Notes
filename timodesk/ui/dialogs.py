@@ -559,6 +559,12 @@ class BackupDialog(FramelessDialog):
         except Exception as e:
             error(self, "恢复失败", str(e))
             return
+        # 备份里可能带着解析密码的校验值，恢复后要让内存里的 vault 跟上，
+        # 否则「查看密码」会以为这个库还没设过解析密码
+        from ..secrets import SecretVault, use_vault
+        from ..settings import Settings
+
+        use_vault(SecretVault(Settings(self.lib.root)))
         self.restored = True
         self.accept()
 
