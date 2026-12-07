@@ -567,6 +567,92 @@ class TestMergeConvergence(SyncTestBase):
         # A 还没拉过合并结果
         self.assertEqual(a.status(), "behind")
 
+
+class TestEncryptionMismatch(SyncTestBase):
+    """一台设备开/关端到端加密时，另一台设备要收到能照做的提示，而不是解析报错。"""
+
+    def test_13_pull_encrypted_after_disabling(self):
+        """本机关掉加密后拉一个密文提交：提示去重设同步密码，本地库不动。"""
+        a, lib_a = self.new_client("a13")
+        note = self.add_note(lib_a, "共同基线", "基线内容")
+        a.enable_encryption("sync-pass-2026")
+        a.push()
+
+        b, _ = self.new_client("b13", with_library=False)
+        b.enable_encryption("sync-pass-2026")
+        b.pull()
+        before = self.reload(b.data_dir).content(note.id)
+
+        # 云端再推一版，B 却在这时关掉了加密
+        self.set_note_content(lib_a, note, "云端改过的内容")
+        a.push(note="再推一版")
+        b.disable_encryption()
+        with self.assertRaises(SyncError) as ctx:
+            b.pull()
+        self.assertEqual(ctx.exception.code, "remote_encrypted")
+        self.assertIn("同步密码", str(ctx.exception))
+        # 本地库没有被破坏
+        self.assertEqual(self.reload(b.data_dir).content(note.id), before)
+
+    def test_14_pull_plaintext_while_encrypted(self):
+        """本机开着加密去拉一个明文提交：提示先关掉加密，本地库不动。"""
+        a, lib_a = self.new_client("a14")
+        note = self.add_note(lib_a, "共同基线", "基线内容")
+        a.push()
+
+        b, _ = self.new_client("b14", with_library=False)
+        b.enable_encryption("sync-pass-2026")
+        with self.assertRaises(SyncError) as ctx:
+            b.pull()
+        self.assertEqual(ctx.exception.code, "remote_plaintext")
+        self.assertIn("关闭端到端加密", str(ctx.exception))
+        self.assertEqual(len(self.reload(b.data_dir).notes), 0)
+
+    def test_15_roundtrip_after_re_enabling(self):
+        """关掉再开（同一个同步密码）之后，仍能正常拉取密文提交。"""
+        a, lib_a = self.new_client("a15")
+        note = self.add_note(lib_a, "共同基线", "基线内容")
+        a.enable_encryption("sync-pass-2026")
+        a.push()
+
+        b, _ = self.new_client("b15", with_library=False)
+        b.enable_encryption("sync-pass-2026")
+        b.pull()
+        b.disable_encryption()
+        b.enable_encryption("sync-pass-2026")
+        self.set_note_content(lib_a, note, "再来一版")
+        a.push(note="再来一版")
+        b.pull()
+        self.assertEqual(b.status(), "same")
+        self.assertIsNotNone(self.reload(b.data_dir).content(note.id))
+
+    def test_16_reopen_requires_same_password(self):
+        """关掉再打开必须输回原来的同步密码。"""
+        a, lib_a = self.new_client("a16")
+        self.add_note(lib_a, "基线", "内容")
+        a.enable_encryption("sync-pass-2026")
+        a.push()
+        a.disable_encryption()
+        with self.assertRaises(SyncError) as ctx:
+            a.enable_encryption("another-pass-2026")
+        self.assertEqual(ctx.exception.code, "encryption_password_mismatch")
+        a.enable_encryption("sync-pass-2026")  # 原密码可以接回去
+        self.assertTrue(a.encryption_enabled)
+
+    def test_17_cannot_reopen_after_plaintext_push(self):
+        """关掉加密期间推过明文，就不许再切回加密（否则同一条链混两种形态）。"""
+        a, lib_a = self.new_client("a17")
+        note = self.add_note(lib_a, "基线", "内容")
+        a.enable_encryption("sync-pass-2026")
+        a.push()
+        a.disable_encryption()
+        self.set_note_content(lib_a, note, "明文推上去的内容")
+        a.push(note="关掉加密后推一版")
+        with self.assertRaises(SyncError) as ctx:
+            a.enable_encryption("sync-pass-2026")
+        self.assertEqual(ctx.exception.code, "encryption_chain_mixed")
+        self.assertIn("明文", str(ctx.exception))
+
 class TestStaleHeadSameDevice(SyncTestBase):
     def test_05_stale_head_same_device(self):
         """同设备本地基线过期：status behind，push 抛 ConflictError 且基线不变。"""

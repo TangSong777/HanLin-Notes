@@ -4,6 +4,14 @@
 > 发版时整本读完，逐条核对是否已写进 `CHANGELOG.md`，然后清空本文件。
 > 只写事实，不写推理过程。历史条目不要回头修改。
 
+## 2026-12-07 — 加密方式对不上时给出能照做的提示
+
+- `sync.py` 新增 `_decrypt_or_explain()`：`pull()`/`merge_remote()` 下载后先核对暂存库是密文还是明文，对不上就抛带 `code` 的 `SyncError`（`remote_encrypted` / `remote_plaintext` / `decrypt_failed`），文案直接说该去设置里做什么，不再掉到「library.json 无法解析」。
+- `sync.py` 关闭端到端加密改为「保留钥匙 + `encOff` 标记」，`enable_encryption()` 支持用同一个密码把加密接回去；关掉期间推过明文（`encPlainPushed`）则拒绝重开，避免同一条链混两种形态。
+- `tests/test_sync.py` 新增 `TestEncryptionMismatch` 5 项（密文/明文不匹配提示、关掉再开、密码不一致、明文推送后不能重开）。
+
+第 4 轮只动这几处，`test_sync.py` 23/23、全量 72/72、`pyflakes` 干净。
+
 当前稳定版本：**1.2.0**
 
 ## 2026-12-07 — 两套口令分开命名，整库加密的边界补测

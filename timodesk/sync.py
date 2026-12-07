@@ -84,7 +84,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from .store import Library
 
-from .crypto import BlobCipher, CryptoError, derive_key
+from .crypto import BlobCipher, CryptoError, derive_key, looks_encrypted
 
 LOGGER = logging.getLogger("timodesk.sync")
 
@@ -1586,6 +1586,8 @@ class SyncClient:
         return self.cipher is not None
 
     def _cipher_from_credential(self) -> BlobCipher | None:
+        if self.credential.get("encOff"):
+            return None
         value = self.credential.get("encKey")
         if not isinstance(value, str) or not value:
             return None
@@ -1603,24 +1605,50 @@ class SyncClient:
     def enable_encryption(self, password: str) -> None:
         """给本设备启用端到端加密。
 
-        要求云端还没有任何提交：已有明文提交的链不能中途改成密文，否则老提交
-        拉下来就是明文、新提交是密文，同一份数据两种形态混在一起。
+        首次启用要求云端还没有任何提交：已有明文提交的链不能中途改成密文，
+        否则老提交拉下来是明文、新提交是密文，同一份数据两种形态混在一起。
+        「关掉再打开」走另一条路——钥匙还留在凭据里，只要密码对得上、且关掉
+        期间没有推过明文，就可以直接接回原来的加密链。
         """
         if not self.paired:
             raise SyncError("请先配对，再启用端到端加密", code="not_paired")
+        key = derive_key(password)
+        saved = self.credential.get("encKey")
+        if isinstance(saved, str) and saved:
+            try:
+                existing = base64.b64decode(saved.encode("ascii"), validate=True)
+            except (ValueError, binascii.Error):
+                existing = b""
+            if existing != key:
+                raise SyncError(
+                    "这次输入的同步密码和之前那次不一样。要么输回原来的密码，"
+                    "要么让云端从空库重新开始。",
+                    code="encryption_password_mismatch",
+                )
+            if self.credential.get("encPlainPushed"):
+                raise SyncError(
+                    "关掉加密之后往云端推过明文，这条链就不能再启用端到端加密了。"
+                    "请让云端从空库重新开始。",
+                    code="encryption_chain_mixed",
+                )
+            self._update_credential({"encOff": False})
+            self.cipher = BlobCipher(key)
+            return
         if self.base_commit:
             raise SyncError(
                 "云端已经有提交，不能再切换加密方式。请让云端从空库重新开始，或先联系管理员清理数据",
                 code="encrypt_remote_not_empty",
             )
-        key = derive_key(password)
-        self._update_credential({"encKey": base64.b64encode(key).decode("ascii")})
+        self._update_credential(
+            {"encKey": base64.b64encode(key).decode("ascii"), "encOff": False}
+        )
         self.cipher = BlobCipher(key)
 
     def disable_encryption(self) -> None:
+        """关闭端到端加密，但把钥匙留在凭据里，方便随时用同一个密码打开。"""
         if self.cipher is None:
             return
-        self._update_credential({"encKey": ""})
+        self._update_credential({"encOff": True})
         self.cipher = None
 
     def _require_token(self) -> str:
@@ -2003,9 +2031,15 @@ class SyncClient:
                     raise SyncError("提交响应缺少 id", code="bad_response")
                 commit_id = str(data["id"])
                 parent_value = data.get("parent")
-                self._update_credential(
-                    {"baseCommit": commit_id, "lastSyncAt": _utc_now_iso(), "app": APP_NAME}
-                )
+                changes: dict[str, Any] = {
+                    "baseCommit": commit_id,
+                    "lastSyncAt": _utc_now_iso(),
+                    "app": APP_NAME,
+                }
+                if self.cipher is None and self.credential.get("encKey"):
+                    # 关掉加密之后推了明文：这条链不能再切回加密
+                    changes["encPlainPushed"] = True
+                self._update_credential(changes)
                 result = PushResult(
                     commit_id=commit_id,
                     parent=parent_value if isinstance(parent_value, str) else None,
@@ -2131,6 +2165,41 @@ class SyncClient:
 
     # -- 下载与切换 -------------------------------------------------------
 
+    def _decrypt_or_explain(self, stage: Path, files: list[dict[str, Any]]) -> None:
+        """把下载下来的暂存库解成明文；密文与明文对不上时给出能照做的提示。
+
+        ``pull``/``merge_remote`` 都需要这一步：只看本机有没有 cipher 就决定要不要
+        解密，会在「另一台设备开/关了加密」时得到一句「library.json 无法解析」，
+        用户根本不知道该怎么办。
+        """
+        index = stage / SYNC_FILE
+        try:
+            head = index.read_bytes()[:64]
+        except OSError:
+            head = b""
+        remote_sealed = looks_encrypted(head)
+        if self.cipher is None and remote_sealed:
+            raise SyncError(
+                "云端保存的是加密内容，但这台设备现在没启用端到端加密。"
+                "请到「云同步设置」里重新输入同步密码，再同步一次。",
+                code="remote_encrypted",
+            )
+        if self.cipher is not None and not remote_sealed:
+            raise SyncError(
+                "云端这份提交是明文（可能来自一台关掉了端到端加密的设备），"
+                "本机开着加密、读不了。请先在云同步设置里关闭端到端加密，再同步一次。",
+                code="remote_plaintext",
+            )
+        if self.cipher is None:
+            return
+        try:
+            self.cipher.decrypt_tree(stage, [str(item.get("path")) for item in files])
+        except CryptoError as exc:
+            raise SyncError(
+                "云端内容解不开：同步密码可能换过，旧提交里的文件是用之前的密码加密的。",
+                code="decrypt_failed",
+            ) from exc
+
     def _base_snapshot(self, stage: Path, token: str) -> Path | None:
         """把上次同步的基准提交（索引 + 正文）下到暂存目录，供三方合并比对。
 
@@ -2198,8 +2267,7 @@ class SyncClient:
             stage = self._stage_dir()
             try:
                 total = self._download_commit(stage, files, token)
-                if self.cipher is not None:
-                    self.cipher.decrypt_tree(stage, [str(item.get("path")) for item in files])
+                self._decrypt_or_explain(stage, files)
                 library = self._validate_staged_library(stage, files)
                 _deduplicate_notes(
                     stage, library, {item["path"]: item["sha256"] for item in files}
@@ -2272,8 +2340,7 @@ class SyncClient:
             stage = self._stage_dir()
             try:
                 downloaded = self._download_commit(stage, files, token)
-                if self.cipher is not None:
-                    self.cipher.decrypt_tree(stage, [str(item.get("path")) for item in files])
+                self._decrypt_or_explain(stage, files)
                 library = self._validate_staged_library(stage, files)
                 count = _deduplicate_notes(stage, library, {item["path"]: item["sha256"] for item in files})
                 if count:
