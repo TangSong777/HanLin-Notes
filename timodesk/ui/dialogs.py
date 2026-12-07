@@ -435,7 +435,11 @@ class VaultDialog(FramelessDialog):
                 if new != self.confirm_edit.text():
                     self._fail("两次输入不一致。")
                     return
-                self.vault.set_password(new)
+                try:
+                    self.vault.set_password(new)
+                except SecretError as exc:
+                    self._fail(str(exc))
+                    return
             else:
                 new = self.new_edit.text()
                 if len(new) < MIN_LENGTH:

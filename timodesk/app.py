@@ -309,6 +309,16 @@ def _maybe_encrypt_passwords(lib, vault) -> None:
         return
     if not count:
         return
+    if vault.enabled:
+        # 已经设过解析密码却还有明文（迁移中断、或手工改过 library.json）：
+        # 这时候只能先解锁再补加密，绝不能再走「设置密码」覆盖掉原来的校验值
+        dlg = VaultDialog(None, vault, VaultDialog.MODE_UNLOCK) if not vault.unlocked else None
+        if dlg is not None and dlg.exec_() != QDialog.Accepted:
+            return
+        changed = lib.seal_passwords(vault)
+        if changed:
+            info(None, "已经加密", f"又加密了 {changed} 条账号密码。")
+        return
     if not confirm(
         None,
         "账号密码还是明文",

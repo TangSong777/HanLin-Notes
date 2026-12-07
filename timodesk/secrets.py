@@ -83,8 +83,10 @@ class SecretVault:
     def unlocked(self) -> bool:
         return self._key is not None
 
-    def set_password(self, password: str) -> None:
-        """首次设置，或直接覆盖（覆盖后旧密文再也解不开）。"""
+    def set_password(self, password: str, *, replace: bool = False) -> None:
+        """首次设置。库已经设过时必须显式 replace=True，否则会静默让旧密文失效。"""
+        if self.enabled and not replace:
+            raise SecretError("这个库已经设过解析密码，换密码要走「修改解析密码」。")
         key = _derive(password)
         self._key = key
         self._settings.set("vault_verify", _verify_hash(key))
@@ -93,7 +95,7 @@ class SecretVault:
     def change_password(self, old: str, new: str) -> None:
         if not self.verify(old):
             raise SecretError("原解析密码不对。")
-        self.set_password(new)
+        self.set_password(new, replace=True)
 
     def verify(self, password: str) -> bool:
         if not self.enabled:

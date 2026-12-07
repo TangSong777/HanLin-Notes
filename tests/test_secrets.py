@@ -211,5 +211,22 @@ check("落盘也没有残留", reloaded3.notes[c1.id].password == "")
 check("清完仍可重新设口令", SecretVault(Settings(work3)).set_password("fresh-pass-2027") is None)
 shutil.rmtree(work3, ignore_errors=True)
 
+# ---- 已启用时不许静默覆盖校验值 ----
+import tempfile as _tf
+
+_vdir = _tf.mkdtemp(prefix="worklib_secret_guard_")
+_vs = SecretVault(Settings(_vdir))
+_vs.set_password("guard-pass-2026")
+try:
+    _vs.set_password("another-pass-2026")
+    check("已启用时 set_password 被拒", False)
+except SecretError:
+    check("已启用时 set_password 被拒", True)
+check("被拒后旧密码仍然有效", _vs.verify("guard-pass-2026"))
+_vs.set_password("another-pass-2026", replace=True)
+check("显式 replace 可以覆盖", _vs.verify("another-pass-2026"))
+check("覆盖后旧密码失效", not _vs.verify("guard-pass-2026"))
+shutil.rmtree(_vdir, ignore_errors=True)
+
 print(f"\n{ok}/{total} PASS")
 sys.exit(0 if ok == total else 1)

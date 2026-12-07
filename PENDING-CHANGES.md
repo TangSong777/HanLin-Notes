@@ -4,6 +4,13 @@
 > 发版时整本读完，逐条核对是否已写进 `CHANGELOG.md`，然后清空本文件。
 > 只写事实，不写推理过程。历史条目不要回头修改。
 
+## 2026-12-07 — 解析密码不能被静默覆盖
+
+- `SecretVault.set_password()` 新增 `replace` 参数：库已经设过解析密码时直接调用会抛 `SecretError`，不再静默换掉校验值让旧密文永久解不开；`change_password()` 内部显式传 `replace=True`。
+- `VaultDialog` 的「设置密码」分支捕获这个错误并显示在对话框里，而不是抛到界面外。
+- `app._maybe_encrypt_passwords()` 区分两种情形：设过解析密码却还有明文（迁移中断或手工改过 `library.json`）走「先解锁 → 补加密」，绝不再走「设置密码」覆盖校验值；没设过才提示新建。
+- `tests/test_secrets.py` 55 → 59 项（已启用时被拒、被拒后旧密码仍有效、显式 replace 可覆盖、覆盖后旧密码失效）。
+
 ## 2026-12-07 — 备份要带上解析密码的校验值
 
 - `backup.create()` 现在把 `settings.json` 一起打包：`vault_verify` 存在里面，缺了它换台机器恢复备份后 `HLP1:` 密文就变成解不开的死数据。
