@@ -429,6 +429,46 @@ class TestDivergedConflict(SyncTestBase):
         self.assertEqual(b.status(), "same")
 
 
+    def test_05_diverged_sync_once_merges_both_sides(self):
+        """分叉时 sync_once 逐条合并：两边内容都留下，另一版成为普通副本，并推回云端。"""
+        a, lib_a = self.new_client("a05")
+        note = self.add_note(lib_a, "共同基线", "基线内容")
+        a.push()
+
+        b, _ = self.new_client("b05", with_library=False)
+        b.pull()
+
+        lib_a2 = self.reload(a.data_dir)
+        self.set_note_content(lib_a2, lib_a2.notes[note.id], "A 的版本")
+        a.push()
+
+        lib_b = self.reload(b.data_dir)
+        self.set_note_content(lib_b, lib_b.notes[note.id], "B 的版本")
+        self.assertEqual(b.status(), "diverged")
+
+        outcome = b.sync_once()
+        self.assertEqual(outcome["state"], "merged")
+        self.assertEqual(outcome["conflicts"], 1)
+        self.assertTrue(outcome["merged"])
+
+        merged = self.reload(b.data_dir)
+        copies = [n for n in merged.notes.values() if "冲突" in (n.title or "")]
+        self.assertEqual(len(copies), 1)
+        # 谁胜出不重要，重要的是两边内容都还在
+        self.assertEqual(
+            {merged.content(note.id)} | {merged.content(c.id) for c in copies},
+            {"A 的版本", "B 的版本"},
+        )
+
+        # 合并结果已推回云端：新设备拉下来同样能看到这份副本
+        c, _ = self.new_client("c05", with_library=False)
+        c.pull()
+        remote_lib = self.reload(c.data_dir)
+        self.assertEqual(len([n for n in remote_lib.notes.values() if "冲突" in (n.title or "")]), 1)
+        self.assertEqual(c.status(), "same")
+        self.assertEqual(b.status(), "same")
+
+
 class TestStaleHeadSameDevice(SyncTestBase):
     def test_05_stale_head_same_device(self):
         """同设备本地基线过期：status behind，push 抛 ConflictError 且基线不变。"""

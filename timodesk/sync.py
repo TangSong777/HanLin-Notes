@@ -82,6 +82,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from .store import Library
+
 from .crypto import BlobCipher, CryptoError, derive_key
 
 LOGGER = logging.getLogger("timodesk.sync")
@@ -368,11 +370,15 @@ class PullResult:
     backup_dir: Path | None = None
     downloaded: int = 0
     deduplicated: int = 0
+    merged: str = ""
+    conflicts: int = 0
+    copies: list[str] = field(default_factory=list)
 
     def __repr__(self) -> str:
         return (
             f"PullResult(commit_id={self.commit_id!r}, changed={self.changed}, "
-            f"file_count={self.file_count}, bytes={self.bytes}, backup_dir={self.backup_dir!r})"
+            f"file_count={self.file_count}, bytes={self.bytes}, backup_dir={self.backup_dir!r}, "
+            f"merged={self.merged!r})"
         )
 
 
@@ -1730,6 +1736,16 @@ class SyncClient:
             result = self.pull(str(remote["id"]), before_apply=before_apply, expected_local=local)
             return {"state": "pulled" if result.changed else "same", "commit": result.commit_id,
                     "deduplicated": result.deduplicated}
+        if state == "diverged" and remote:
+            # 两边都有改动：不再各自保留、等用户手动处理，而是逐条合并后推回云端。
+            result = self.merge_remote(before_apply=before_apply, expected_local=local)
+            return {
+                "state": "merged",
+                "commit": result.commit_id,
+                "merged": result.merged,
+                "conflicts": result.conflicts,
+                "copies": result.copies,
+            }
         return {"state": state}
 
     # -- 状态比较 ---------------------------------------------------------
@@ -2087,6 +2103,110 @@ class SyncClient:
 
 
     # -- 下载与切换 -------------------------------------------------------
+
+    def _base_snapshot(self, stage: Path, token: str) -> Path | None:
+        """把上次同步的基准提交（索引 + 正文）下到暂存目录，供三方合并比对。
+
+        只取 ``library.json`` 与 ``notes/*.md``：合并时「改没改过」看的是正文的
+        sha256，不需要把几十兆附件也拉下来。基准拿不到时返回 None，合并会退化成
+        「谁新用谁、另一份留副本」。
+        """
+        base_id = str(self.credential.get("baseCommit") or "")
+        if not base_id:
+            return None
+        commit = self._fetch_commit(base_id, token)
+        files = [item for item in commit.get("files") or [] if isinstance(item, dict)]
+        wanted = [
+            item for item in files
+            if str(item.get("path")) == SYNC_FILE
+            or str(item.get("path") or "").replace("\\", "/").startswith("notes/")
+        ]
+        if not any(str(item.get("path")) == SYNC_FILE for item in wanted):
+            return None
+        base_dir = stage / "_base"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        self._download_commit(base_dir, wanted, token)
+        if self.cipher is not None:
+            self.cipher.decrypt_tree(base_dir, [str(item.get("path")) for item in wanted])
+        return base_dir
+
+    def merge_remote(self, *, before_apply=None, expected_local=None) -> PullResult:
+        """本地与云端都有改动时：下载云端 → 按笔记三方合并进本地 → 把结果推上去。
+
+        与 :meth:`pull` 的区别是**不整库替换**：本地没上传的改动不会被挪进
+        ``.sync-backup-*``，只有真正两边都改过的笔记才另存一份冲突副本。
+        """
+        from .merge import merge_into
+
+        token = self._require_token()
+        lock = self._acquire_sync_lock()
+        report = None
+        target_id = ""
+        parent_value = None
+        device = ""
+        file_count = 0
+        total = 0
+        try:
+            self._recover_interrupted()
+            self._ensure_not_busy(False)
+            remote = self._remote_head(token)
+            if remote is None:
+                raise SyncError("服务端还没有任何提交可拉取", code="no_commits")
+            target_id = str(remote.get("id") or "")
+            if not target_id:
+                raise InvalidCommitError("目标提交 id 为空")
+            commit = self._fetch_commit(target_id, token)
+            files = [item for item in commit["files"] if isinstance(item, dict)]
+            if not files:
+                raise InvalidCommitError(f"提交 {target_id} 的文件清单为空")
+            parent_value = commit.get("parent") if isinstance(commit.get("parent"), str) else None
+            device = str(commit.get("device") or "")
+            file_count = len(files)
+            stage = self._stage_dir()
+            try:
+                total = self._download_commit(stage, files, token)
+                if self.cipher is not None:
+                    self.cipher.decrypt_tree(stage, [str(item.get("path")) for item in files])
+                library = self._validate_staged_library(stage, files)
+                _deduplicate_notes(
+                    stage, library, {item["path"]: item["sha256"] for item in files}
+                )
+                base_dir = self._base_snapshot(stage, token)
+                if before_apply is not None:
+                    before_apply()
+                self._ensure_not_busy(False)
+                if expected_local is not None and self._local_manifest() != expected_local:
+                    raise SnapshotUnstable("下载期间本地笔记有改动，已保留本地和云端两份。")
+                local = Library(self.data_dir).load()
+                report = merge_into(local, stage, base_dir)
+                LOGGER.info("合并云端提交 %s：%s", target_id, report.summary())
+                self._update_credential(
+                    {"baseCommit": target_id, "lastSyncAt": _utc_now_iso()}
+                )
+            finally:
+                shutil.rmtree(str(stage), ignore_errors=True)
+        finally:
+            self._release_sync_lock(lock)
+
+        # 合并结果推回云端（同一台设备同一台机器，报错就让下一轮自动同步接手）
+        pushed: PullResult | None = None
+        try:
+            pushed = self.push(note="合并本机与云端的改动")
+        except SyncError as exc:
+            LOGGER.warning("合并后推送失败（下次自动同步会重试）：%s", exc)
+        return PullResult(
+            commit_id=(pushed.commit_id if pushed is not None else target_id),
+            parent=parent_value,
+            device=device,
+            file_count=file_count,
+            bytes=total,
+            changed=True,
+            backup_dir=None,
+            downloaded=total,
+            merged=report.summary() if report is not None else "",
+            conflicts=report.conflicts if report is not None else 0,
+            copies=list(report.copies) if report is not None else [],
+        )
 
     def pull(self, commit_id: str | None = None, *, maintenance: bool = False,
              before_apply=None, expected_local=None) -> PullResult:

@@ -6,6 +6,14 @@
 
 当前稳定版本：**1.2.0**
 
+## 2026-12-07 — 云同步冲突改为逐条合并
+
+- 原来 `sync_once()` 遇到分叉只把状态报成 `diverged`，什么都不做；`pull()` 是整库覆盖，本地未上传的改动只能到 `.sync-backup-*` 里手工找回。新增 `timodesk/merge.py` 做三方合并（基准 = 上次同步的提交），并把 `pull()` 换成 `merge_remote()`。
+- 合并规则：一边改就用那一边；两边都改则「更新时间新的留在原 id，另一版另存为标题带（冲突 MM-DD HH:MM）的新笔记」；一边删、另一边没动才跟着删；附件与历史取并集，同名不同内容加 `-2` 后缀；悬空主题落到「（未分类）」。
+- `PullResult` 增加 `merged/conflicts/copies`；`sync_once()` 的分叉分支返回 `state="merged"` 并在合并后自动把结果推回云端（推送失败不算同步失败，下一轮重试）。下载期间本地又改动会抛 `SnapshotUnstable` 放弃本次合并，两份都保留。
+- 自动同步与云同步窗口都认 `merged` 状态：同步后刷新界面，提示里写清合并了几条、其中几条留了副本。
+- 测试：新增 `test_merge.py` 33 项、`test_sync.py` 加一个分叉合并用例（15 个用例全过）；全量 69/69 通过。
+
 ## 2026-12-07 — 库体检与并发保存修复
 
 - `store.save()` 与 `store.set_content()` 的临时文件改用 `tempfile.mkstemp` 唯一名（原来固定为 `library.json.tmp` 与 `<id>.md.tmp`）。自动同步线程与界面线程同时保存时会撞同一个临时文件，`Data/error.log` 里的 `FileNotFoundError: library.json.tmp -> library.json` 即此。`_replace_retry()` 另外把「源文件已被对方搬走、目标已存在」视为成功。

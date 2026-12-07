@@ -311,7 +311,7 @@ class SyncDialog(OperationDialog):
 
         def done(result):
             self.detail.setText(status_text(result))
-            if result.get("state") == "pulled":
+            if result.get("state") in ("pulled", "merged"):
                 self.restored = True
                 self.accept()
 

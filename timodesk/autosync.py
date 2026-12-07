@@ -41,6 +41,13 @@ CHECK_INTERVAL_MS = 10 * 60 * 1000
 
 def status_text(result) -> str:
     state = (result or {}).get("state")
+    if state == "merged":
+        detail = (result or {}).get("merged") or "两边的改动已并到一起"
+        conflicts = (result or {}).get("conflicts") or 0
+        text = f"已合并：{detail}。"
+        if conflicts:
+            text += f"其中 {conflicts} 条两边都改过，各留了一份副本。"
+        return text
     labels = {
         "pushed": "已同步到云端。",
         "pulled": "已同步云端更新，原内容已备份。",
@@ -215,9 +222,9 @@ class AutoSync(QObject):
         self._thread = None
         self._failures = 0
         state = (result or {}).get("state")
-        self._release_restore(state == "pulled")
+        self._release_restore(state in ("pulled", "merged"))
         message = status_text(result)
-        if message != self.last_status and state in ("pushed", "diverged"):
+        if message != self.last_status and state in ("pushed", "diverged", "merged"):
             self._toast_once(message)
         self.last_status = message
 
