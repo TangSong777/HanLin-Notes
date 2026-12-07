@@ -1,7 +1,9 @@
 """整库加密（DataVault）的往返测试。"""
 from __future__ import annotations
 
+import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -112,6 +114,55 @@ expect_error("口令太短被拒", lambda: Vault(ROOT).init("short"))
 
 print("\n== 重复开启加密要被拒 ==")
 AGAIN = Path("worklib_vault_again")
+
+# ---------- 运行中开启整库加密：库对象与历史版本要跟着走 ----------
+LIVE = Path("worklib_vault_live")
+shutil.rmtree(LIVE, ignore_errors=True)
+live = Library(LIVE).load()
+live_topic = live.add_topic("运行中加密")
+live_note = live.add_note(live_topic.id, content="加密前的正文", title="一条笔记")
+live.save()
+
+ui_vault = Vault(LIVE)
+ui_vault.init(PASSWORD)
+check("运行中开启后正文已加密", looks_sealed((LIVE / "notes" / (live_note.id + ".md")).read_bytes()))
+check("运行中开启后库对象仍读到明文", live.content(live_note.id) == "加密前的正文")
+
+live.set_content(live_note.id, "加密之后又改一次")
+live.save()
+check("后续保存写成密文", looks_sealed((LIVE / "notes" / (live_note.id + ".md")).read_bytes()))
+check("后续保存内容没丢", live.content(live_note.id) == "加密之后又改一次")
+
+hist_files = sorted((LIVE / "history").rglob("*.json"))
+check("加密期间改过正文会留历史版本", len(hist_files) >= 1)
+check("历史版本也是密文", bool(hist_files) and looks_sealed(hist_files[0].read_bytes()))
+
+# 解锁状态在进程内是共享的（Library 与界面里的 DataVault 共用同一把钥匙），
+# 所以「没解锁」只能在新进程里验证——这才是用户重启程序时的真实处境。
+probe = subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        (
+            "import sys; sys.path.insert(0, r'%s');"
+            "from timodesk.store import Library;"
+            "lib = Library(r'%s').load();"
+            "print(len(lib.notes), bool(lib.load_error))"
+        )
+        % (Path(__file__).resolve().parent.parent, LIVE.resolve()),
+    ],
+    capture_output=True,
+    text=True,
+    encoding="utf-8",
+    env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+)
+check("新进程未解锁时读到空库并记下原因", probe.stdout.strip() == "0 True")
+locked = Library(LIVE)
+locked.vault.unlock(PASSWORD)
+locked.load()
+check("解锁后正文读得回来", locked.content(live_note.id) == "加密之后又改一次")
+check("解锁后历史版本可读", locked.history.count(live_note.id) >= 1)
+
 shutil.rmtree(AGAIN, ignore_errors=True)
 AGAIN.mkdir()
 seed = Library(AGAIN).load()

@@ -344,22 +344,25 @@ class MainWindow(QMainWindow):
             self,
             "开启整库加密",
             "开启后 library.json、笔记正文、历史版本都会变成密文，"
-            "只有输入解析密码才能打开这个库。\n\n"
+            "只有输入整库密码才能打开这个库。\n\n"
+            "这个密码和「账号密码保护」里的解析密码是两回事：整库密码保护全部笔记，\n"
+            "解析密码只管账号笔记里的那几串密码。"
+            
             "附件（图片等）不加密，仍可在文件夹里直接打开。\n"
             "请记牢这个密码：忘了就再也打不开自己的笔记。",
             ok_text="继续",
         ):
             return
         first = InputDialog(
-            self, "设置解析密码", "解析密码", placeholder="至少 8 位，忘了打不开笔记", password=True
+            self, "设置整库密码", "整库密码", placeholder="至少 8 位，忘了打不开笔记", password=True
         )
         if first.exec_() != QDialog.Accepted:
             return
-        second = InputDialog(self, "再输一次", "解析密码", placeholder="再输一次确认", password=True)
+        second = InputDialog(self, "再输一次", "整库密码", placeholder="再输一次确认", password=True)
         if second.exec_() != QDialog.Accepted:
             return
         if first.value != second.value:
-            error(self, "两次不一样", "两次输入的解析密码不一致，没有改动数据。")
+            error(self, "两次不一样", "两次输入的整库密码不一致，没有改动数据。")
             return
         try:
             with self._wait_cursor():
@@ -370,7 +373,7 @@ class MainWindow(QMainWindow):
         info(
             self,
             "已开启整库加密",
-            f"{count} 个文件已经加密。下次启动要先输入解析密码才能打开。",
+            f"{count} 个文件已经加密。下次启动要先输入整库密码才能打开。",
         )
 
     def reset_vault(self):
@@ -433,7 +436,8 @@ class MainWindow(QMainWindow):
                 self,
                 vault,
                 VaultDialog.MODE_CREATE,
-                reason="设一个解析密码，之后查看账号密码时要输入它。",
+                reason="设一个解析密码，之后查看账号密码时要输入它。"
+                "它只管账号笔记里的那几串密码；要连正文一起加密，用「整库加密」。",
             )
             if dlg.exec_() != QDialog.Accepted:
                 return

@@ -327,7 +327,7 @@ def _maybe_encrypt_passwords(lib, vault) -> None:
 
 
 def _unlock_data_vault(root) -> DataVault:
-    """整库加密时先问解析密码；返回的 Vault 已解锁（未启用时原样返回）。"""
+    """整库加密时先问整库密码；返回的 Vault 已解锁（未启用时原样返回）。"""
     data_vault = DataVault(root)
     if not data_vault.enabled():
         return data_vault
@@ -335,8 +335,8 @@ def _unlock_data_vault(root) -> DataVault:
         dlg = InputDialog(
             None,
             "解锁数据",
-            "解析密码",
-            placeholder="这个库开了整库加密，输入解析密码才能打开",
+            "整库密码",
+            placeholder="这个库开了整库加密，输入整库密码才能打开",
             password=True,
         )
         if dlg.exec_() != QDialog.Accepted:
@@ -345,7 +345,7 @@ def _unlock_data_vault(root) -> DataVault:
             data_vault.unlock(dlg.value or "")
             return data_vault
         except VaultError:
-            error(None, "解不开", "解析密码不对，再试一次。")
+            error(None, "解不开", "整库密码不对，再试一次。")
     raise SystemExit(0)
 
 
