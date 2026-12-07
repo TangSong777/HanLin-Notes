@@ -774,11 +774,6 @@ class NoteEditor(QWidget):
         self._pw_timer = QTimer(self)
         self._pw_timer.setSingleShot(True)
         self._pw_timer.timeout.connect(self._hide_password)
-        # 复制走的明文别一直躺在剪贴板里：60 秒后清掉（内容被换过就不动）
-        self._copied_secret = ""
-        self._clip_timer = QTimer(self)
-        self._clip_timer.setSingleShot(True)
-        self._clip_timer.timeout.connect(self._clear_clipboard_secret)
         self._window_hooked = False
         self.account_tip = QLabel(
             "账号名与备注是明文，随手可看；密码用解析密码加密后保存，查看时要再输一次。",
@@ -930,7 +925,6 @@ class NoteEditor(QWidget):
             return
         if self._pw_state == "shown":
             self._copy(self.password_edit.text())
-            self._arm_clipboard_clear(self.password_edit.text())
             return
         if not self._unlock_vault("复制密码需要解析密码。"):
             return
@@ -941,25 +935,6 @@ class NoteEditor(QWidget):
             dlg_error(self.window(), "解不开这段密码", str(exc))
             return
         self._copy(plain)
-        self._arm_clipboard_clear(plain)
-
-    def _arm_clipboard_clear(self, secret: str):
-        """复制走密码后 60 秒把它从剪贴板撤掉（期间被换成别的内容就不动）。"""
-        self._copied_secret = secret or ""
-        if self._copied_secret:
-            self._clip_timer.start(60_000)
-
-    def _clear_clipboard_secret(self):
-        if not self._copied_secret:
-            return
-        from PyQt5.QtWidgets import QApplication
-
-        board = QApplication.clipboard()
-        if board.text() == self._copied_secret:
-            board.clear()
-            self.save_state.setText("剪贴板已清空")
-            QTimer.singleShot(1200, lambda: self.save_state.setText(""))
-        self._copied_secret = ""
 
     def hook_window(self, host):
         """由主窗口在搭好界面后调用：把失活事件转进来。
