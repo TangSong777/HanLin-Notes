@@ -58,6 +58,10 @@ def create(lib, stamp: str | None = None, include_attachments: bool = True) -> P
     try:
         with zipfile.ZipFile(temporary, "w") as z:
             _add(z, lib.json_path, "library.json")
+            # 开了整库加密时，清单没有口令解不开，必须一起备份
+            manifest = lib.root / "vault.json"
+            if manifest.is_file():
+                _add(z, manifest, "vault.json")
             dirs = [("notes", "*.md"), ("history", "*.json")]
             if include_attachments:
                 dirs.append(("attachments", "*"))
@@ -143,6 +147,11 @@ def restore(lib, src: Path) -> None:
         libjson = tmp / "library.json"
         if not libjson.exists():
             raise ValueError("备份里没有 library.json")
+        # 备份若来自加密库，清单也要一起还原，否则正文解不开
+        src_manifest = tmp / "vault.json"
+        if src_manifest.exists():
+            shutil.copy2(src_manifest, lib.root / "vault.json")
+            lib.vault = type(lib.vault)(lib.root)
         notes = lib.root / "notes"
         if notes.exists():
             shutil.rmtree(notes)

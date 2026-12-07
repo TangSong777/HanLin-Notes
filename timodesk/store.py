@@ -22,6 +22,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 
 from .history import NoteHistory
+from .vault import Vault, VaultError
 from pathlib import Path
 # 笔记类型：与外部导出格式的 type 名称一致
 INBOX_TOPIC = "（未分类）"
@@ -271,7 +272,10 @@ class Note:
     description: str = ""
     images: list[str] = field(default_factory=list)
     account: str = ""
+    #: 密码密文（`HLP1:` 开头，见 timodesk/secrets.py）。明文一律不落盘。
     password: str = ""
+    #: 运行时明文缓存：解锁后由界面填入，不参与序列化。
+    password_plain: str = field(default="", compare=False, repr=False)
     remark: str = ""
     date: dict | None = None
     tags: list[str] = field(default_factory=list)
@@ -280,7 +284,14 @@ class Note:
     remind_at: str | None = None
 
     def to_json(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        # 明文密码只活在内存里，落盘的是 password 字段里的密文
+        data.pop("password_plain", None)
+        return data
+
+    @property
+    def has_password(self) -> bool:
+        return bool(self.password or self.password_plain)
 
     # 稳定排序键：置顶优先，其次 pinned/updated 时间
     def sort_key(self, mode: str = "updated", content: str = "") -> tuple:
@@ -336,7 +347,27 @@ class Library:
         self.bad_files: list[str] = []
         self._dirty = False
         self._saved_signature: str | None = None
-        self.history = NoteHistory(self.root)
+        # 整库加密：vault.enabled() 为真时，索引与正文都要先解锁才能读写
+        self.vault = Vault(self.root)
+        self.history = NoteHistory(self.root, vault=self.vault)
+
+    # ---------- 加解密读写 ----------
+    def _load_text(self, path: Path, *, errors: str = "strict") -> str:
+        return self.vault.read_bytes(path).decode("utf-8", errors)
+
+    def _dump(self, path: Path, data: bytes) -> None:
+        """原子写入（开了加密就先加密），临时文件用唯一名避免并发互踩。"""
+        rel = path.relative_to(self.root).as_posix()
+        payload = self.vault.seal_bytes(data, rel) if self.vault.enabled() else data
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix="." + path.stem + "-", suffix=".tmp", dir=path.parent)
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+            _replace_retry(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     # ---------- 路径 ----------
     @property
@@ -370,7 +401,11 @@ class Library:
         if not self.json_path.exists():
             return self
         try:
-            data = json.loads(self.json_path.read_text(encoding="utf-8"))
+            data = json.loads(self._load_text(self.json_path))
+        except VaultError as exc:
+            # 库是加密的但还没解锁：保持空库状态，由启动流程先问口令
+            self.load_error = f"VaultError: {exc}"
+            return self
         except (OSError, ValueError) as exc:
             # 元数据坏了：留档后以空库启动，别让程序连窗口都打不开
             self.load_error = f"{type(exc).__name__}: {exc}"
@@ -395,11 +430,11 @@ class Library:
                 self._content[n.id] = ""
                 continue
             try:
-                self._content[n.id] = p.read_text(encoding="utf-8")
+                self._content[n.id] = self._load_text(p)
             except UnicodeDecodeError:
                 # 用户可能用别的编辑器把它存成 GBK：尽量读出来，别让整库打不开
                 self.bad_files.append(p.name)
-                self._content[n.id] = p.read_text(encoding="utf-8", errors="replace")
+                self._content[n.id] = self._load_text(p, errors="replace")
             except OSError:
                 self.bad_files.append(p.name)
                 self._content[n.id] = ""
@@ -428,15 +463,7 @@ class Library:
         signature = text.replace(f'"savedAt":"{payload["savedAt"]}"', '"savedAt":""', 1)
         if signature == self._saved_signature and self.json_path.is_file():
             return
-        # 临时文件用唯一名：自动同步线程与界面线程会同时保存，固定名会互相踩。
-        fd, name = tempfile.mkstemp(prefix=".library-", suffix=".tmp", dir=self.root)
-        os.close(fd)
-        tmp = Path(name)
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            _replace_retry(tmp, self.json_path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        self._dump(self.json_path, text.encode("utf-8"))
         self._saved_signature = signature
 
     # ---------- 撤销用的快照 ----------
@@ -491,11 +518,8 @@ class Library:
             if nid in snap.contents:
                 body = snap.contents[nid]
                 self._content[nid] = body
-                path = self.note_path(nid)
-                tmp = path.with_suffix(".md.tmp")
                 try:
-                    tmp.write_text(body, encoding="utf-8")
-                    _replace_retry(tmp, path)
+                    self._dump(self.note_path(nid), body.encode("utf-8"))
                 except OSError:
                     pass
         self.save()
@@ -504,7 +528,7 @@ class Library:
     def content(self, note_id: str) -> str:
         if note_id not in self._content:
             p = self.note_path(note_id)
-            self._content[note_id] = p.read_text(encoding="utf-8") if p.exists() else ""
+            self._content[note_id] = self._load_text(p) if p.exists() else ""
         return self._content[note_id]
 
     def set_content(self, note_id: str, text: str) -> None:
@@ -517,17 +541,49 @@ class Library:
                     self.history.capture(note, old)
                 except OSError:
                     pass
-        p = self.note_path(note_id)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix=".note-", suffix=".tmp", dir=p.parent)
-        os.close(fd)
-        tmp = Path(name)
-        try:
-            tmp.write_text(text, encoding="utf-8", newline="\n")
-            _replace_retry(tmp, p)
-        finally:
-            tmp.unlink(missing_ok=True)
+        self._dump(self.note_path(note_id), text.encode("utf-8"))
         self._content[note_id] = text
+
+    # ---- 账号密码 -----------------------------------------------------
+
+    def seal_passwords(self, vault) -> int:
+        """把还在明文里的账号密码加密，返回处理条数。
+
+        幂等：已经是 `HLP1:` 密文的跳过；`vault` 未解锁时抛异常（调用方要先要口令）。
+        """
+        changed = 0
+        for note in self.notes.values():
+            value = note.password
+            if not value or value.startswith("HLP1:"):
+                continue
+            plain = value
+            note.password = vault.seal(plain, note.id)
+            note.password_plain = plain
+            changed += 1
+        if changed:
+            self.save()
+        return changed
+
+    def plaintext_password_count(self) -> int:
+        """还有多少条密码是明文（既不是空、也不是密文、也没在内存里解锁）。"""
+        count = 0
+        for note in self.notes.values():
+            value = note.password
+            if value and not value.startswith("HLP1:"):
+                count += 1
+        return count
+
+    def set_note_password(self, note_id: str, plain: str, vault) -> None:
+        """写入一条笔记的密码：有密钥就加密存，没解锁就拒绝（不落明文）。"""
+        note = self.notes.get(note_id)
+        if note is None:
+            return
+        if not plain:
+            note.password = ""
+            note.password_plain = ""
+            return
+        note.password = vault.seal(plain, note_id)
+        note.password_plain = plain
 
     def sorted_topics(self, state: str = "active") -> list[Topic]:
         ts = [t for t in self.topics.values() if t.state == state]

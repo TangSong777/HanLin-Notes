@@ -721,12 +721,21 @@ def collect_local_manifest(root: Any, cipher: BlobCipher | None = None) -> dict[
 # ---------------------------------------------------------------------------
 
 
+def _sealed_value(value: Any) -> bool:
+    """本地加密过的账号密码（`HLP1:` 开头）不算明文泄漏，可以照常上传。"""
+    return isinstance(value, str) and value.startswith("HLP1:")
+
+
 def _scan_json_value(value: Any, rel: str, findings: list[dict[str, Any]], prefix: str = "") -> None:
     if isinstance(value, dict):
         for key, item in value.items():
             key_text = str(key)
             field = f"{prefix}.{key_text}" if prefix else key_text
-            if SENSITIVE_KEY_RE.search(key_text) and _nonempty_value(item):
+            if (
+                SENSITIVE_KEY_RE.search(key_text)
+                and _nonempty_value(item)
+                and not _sealed_value(item)
+            ):
                 findings.append({"path": rel, "field": field, "line": None})
             _scan_json_value(item, rel, findings, field)
     elif isinstance(value, (list, tuple)):
@@ -1750,6 +1759,22 @@ class SyncClient:
 
     # -- 状态比较 ---------------------------------------------------------
 
+    def _guard_data_vault(self) -> None:
+        """整库加密的库不能走云同步。
+
+        整库加密后 ``library.json`` 与正文在磁盘上都是密文，上传上去另一台设备
+        要先有同一个整库口令才解得开，而 pull 的校验与合并都依赖明文结构。云同步
+        自己已经有端到端加密（``BlobCipher``），两层叠加既没必要也容易出事。
+        """
+        from .vault import Vault as DataVault
+
+        if DataVault(self.data_dir).enabled():
+            raise SyncError(
+                "这个库开了整库加密，云同步用不了。请先在「数据与设置 → 整库加密」里关掉，"
+                "再用同步设置里的端到端加密保护上传内容。",
+                code="data_vault_enabled",
+            )
+
     def status(self) -> str:
         """比较本地基线与服务端最新提交。
 
@@ -1760,6 +1785,7 @@ class SyncClient:
         diverged  双方都有新改动，或基线已不在服务端历史中
         unknown   无法判定（历史过深、远端提交不可读等）
         """
+        self._guard_data_vault()
         token = self._require_token()
         remote = self._remote_head(token)
         base = self.base_commit
@@ -1893,6 +1919,7 @@ class SyncClient:
         - op_id 由调用方指定时可实现幂等重放：同一 opId 且负载相同，服务端返回
           replay=true 的原提交。
         """
+        self._guard_data_vault()
         token = self._require_token()
         lock = self._acquire_sync_lock()
         try:
@@ -2217,6 +2244,7 @@ class SyncClient:
         若目标应用正在写（检测到锁文件）或 maintenance=True，则拒绝切换。
         下载/校验全部在暂存目录完成，任何一步失败都不会改动当前库。
         """
+        self._guard_data_vault()
         token = self._require_token()
         lock = self._acquire_sync_lock()
         try:

@@ -6,6 +6,26 @@
 
 当前稳定版本：**1.2.0**
 
+## 2026-12-07 — 账号密码改解析密码加密
+
+- 新增 `timodesk/secrets.py`：账号密码不再明文落盘，改为 `HLP1:` + AES-GCM 密文（AAD 绑定笔记 id，挪到别的笔记上解不开）。密钥 = PBKDF2-HMAC-SHA256(解析密码, 固定应用盐, 20 万次)，同一份内容同一 id 密文稳定，云同步的去重与增量不受影响。
+- 界面：账号名与备注照旧直接显示；密码默认遮住，点「查看」要输解析密码，明文只显示 45 秒后自动隐藏；「设置/修改」也要在解锁态下才能写回。
+- 数据菜单新增「账号密码保护…」用来设置或更换解析密码；旧库第一次打开会在窗口出来后提示一次性迁移，迁移后 `library.json` 里只剩密文（`password_plain` 只在内存，`Note.to_json()` 落盘时剔除）。
+- 云同步的安全扫描（`find_unsafe_content`）放行 `HLP1:` 开头的值，因此没开同步加密也能上传。
+- 忘记解析密码 = 这批密码解不开，笔记本身不受影响。没有做 Windows PIN/Hello 校验：那需要 WinRT projection，打包体积与稳定性代价大。
+- 测试：新增 `tests/test_secrets.py` 37 项（迁移幂等、错口令、换 id 解不开、落盘无明文、账号名仍明文、安全扫描豁免）。
+
+## 2026-12-07 — 整库加密与账号密码解析密码
+
+- 新增 `timodesk/vault.py`：`Data/` 里的 `library.json`、`notes/*.md`、`history/**` 全部以 `HLNV + nonce + AES-GCM` 密文落盘（AAD 绑定相对路径，换个文件名就解不开），明文清单 `vault.json` 只存 KDF 参数与校验值。密钥 = PBKDF2-HMAC-SHA256(解析密码, 固定应用盐, 20 万次)，不同电脑用同一口令能解开同一份数据。附件目录不加密（界面要直接加载图片，加密后每次都得解密到临时文件）。
+- 保留目录结构而不是打成单个 vault 文件：改一条笔记只重写一条，不必每次重写整库（1009 条实测 3.3 秒、还怕断电）。
+- 解锁状态按数据目录在进程内共享（`_UNLOCKED`），`Library`、同步、备份各自新建的 `Vault` 实例共享同一次解锁；启动时先问解析密码再 `Library.load()`。
+- `Library` 新增 `_load_text`/`_dump` 两个加解密读写入口，`load/save/content/set_content/restore` 全部改走它们；`NoteHistory` 接受 `vault` 参数，历史版本同样加密。
+- 备份把 `vault.json` 一并打包，恢复时一起还原（否则备份里的正文解不开）；`backup.create()` 与 `restore()` 同步调整。
+- 云同步加守卫：`status/push/pull/merge_remote` 检测到整库加密直接抛 `SyncError(code="data_vault_enabled")` 并提示改用同步自带的端到端加密。整库密文上传后另一端需要同一个整库口令，而校验与合并都依赖明文结构。
+- 界面：数据菜单新增「整库加密…」（开启时输入两次解析密码并提示忘了打不开、关闭时二次确认并还原明文）；启动时 `_unlock_data_vault()` 最多三次口令尝试。
+- 测试：新增 `tests/test_vault.py` 26 项；`test_backup.py` 17 项、`test_history.py` 18 项、`test_secrets.py` 37 项通过；真实库副本演练：1012 条笔记 / 34 主题 / 1032 个文件，加密 3.34 秒，重开正文完全一致。
+
 ## 2026-12-07 — 云同步冲突改为逐条合并
 
 - 原来 `sync_once()` 遇到分叉只把状态报成 `diverged`，什么都不做；`pull()` 是整库覆盖，本地未上传的改动只能到 `.sync-backup-*` 里手工找回。新增 `timodesk/merge.py` 做三方合并（基准 = 上次同步的提交），并把 `pull()` 换成 `merge_remote()`。

@@ -7,6 +7,9 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
+from timodesk.secrets import current_vault, use_vault
+from timodesk.secrets import SecretVault
+from timodesk.settings import Settings
 from timodesk.store import Library
 from timodesk.ui.main_window import MainWindow
 from timodesk.ui.theme import app_qss
@@ -35,6 +38,7 @@ def main():
     app.setStyleSheet(app_qss())
 
     lib = Library(ROOT / "lib").load()
+    use_vault(SecretVault(Settings(lib.root)))
     topic = lib.add_topic("UI 测试")
     lib.save()
 
@@ -83,12 +87,21 @@ def main():
     select(ac)
     w.editor.title_edit.setText("某站")
     w.editor.account_edit.setText("me@example.com")
-    w.editor.password_edit.setText("pw123")
     w.editor.remark_edit.setText("这是备注")
+    # 密码走「解析密码」流程：设一个口令、进入编辑态、输入后落盘为密文
+    vault = current_vault()
+    if not vault.enabled:
+        vault.set_password("test-pass-2026")
+    w.editor._ensure_vault = lambda *a, **k: True
+    w.editor._edit_password()
+    w.editor.password_edit.setText("pw123")
+    w.editor._on_password_typed()
     app.processEvents()
     w._flush_save()
     check("账号写回", lib.notes[ac.id].account == "me@example.com", lib.notes[ac.id].account)
-    check("密码写回", lib.notes[ac.id].password == "pw123", lib.notes[ac.id].password)
+    saved_pw = lib.notes[ac.id].password
+    check("密码落盘是密文", saved_pw.startswith("HLP1:"), saved_pw[:12])
+    check("密码能解回", vault.unseal(saved_pw, ac.id) == "pw123")
     check("备注写回", lib.notes[ac.id].remark == "这是备注", lib.notes[ac.id].remark)
     check("账号标题写回", lib.notes[ac.id].title == "某站", lib.notes[ac.id].title)
 

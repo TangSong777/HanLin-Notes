@@ -8,7 +8,10 @@ from pathlib import Path
 
 
 class Settings:
-    """数据目录里的 settings.json：纯本地的小配置，不存密码。"""
+    """数据目录里的 settings.json：纯本地的小配置。
+
+账号密码的解析密码只在这里存一个校验值（sha256(派生密钥)），不存口令本身。
+"""
 
     def __init__(self, root: Path | str):
         self.root = Path(root)

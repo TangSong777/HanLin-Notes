@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..secrets import MIN_LENGTH, SecretError
 from .title_bar import FramelessDialog, app_icon
 from .visuals import glyph
 
@@ -332,6 +333,118 @@ class InputDialog(FramelessDialog):
                 self.edit.setFocus()
                 return
         self.value = text
+        self.accept()
+
+
+class VaultDialog(FramelessDialog):
+    """账号密码的解析密码：解锁 / 首次设置 / 修改。
+
+    密码本身不保存，只在解锁期间留在内存里；`settings.json` 只存校验值。
+    """
+
+    MODE_UNLOCK = "unlock"
+    MODE_CREATE = "create"
+    MODE_CHANGE = "change"
+
+    def __init__(self, parent, vault, mode: str = MODE_UNLOCK, *, reason: str = ""):
+        titles = {
+            self.MODE_UNLOCK: "输入解析密码",
+            self.MODE_CREATE: "设置解析密码",
+            self.MODE_CHANGE: "修改解析密码",
+        }
+        super().__init__(parent, titles.get(mode, "解析密码"))
+        self.vault = vault
+        self.mode = mode
+        lay = QVBoxLayout(self.body)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(10)
+
+        if reason:
+            hint = QLabel(reason, objectName="DialogText")
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
+
+        if mode in (self.MODE_UNLOCK, self.MODE_CHANGE):
+            lay.addWidget(QLabel("当前解析密码", objectName="FieldLabel"))
+            self.old_edit = QLineEdit()
+            self.old_edit.setEchoMode(QLineEdit.Password)
+            self.old_edit.setPlaceholderText("输入解析密码")
+            lay.addWidget(self.old_edit)
+
+        if mode in (self.MODE_CREATE, self.MODE_CHANGE):
+            lay.addWidget(QLabel("新的解析密码", objectName="FieldLabel"))
+            self.new_edit = QLineEdit()
+            self.new_edit.setEchoMode(QLineEdit.Password)
+            self.new_edit.setPlaceholderText(f"至少 {MIN_LENGTH} 位，别和别处重复")
+            lay.addWidget(self.new_edit)
+            lay.addWidget(QLabel("再输一次", objectName="FieldLabel"))
+            self.confirm_edit = QLineEdit()
+            self.confirm_edit.setEchoMode(QLineEdit.Password)
+            lay.addWidget(self.confirm_edit)
+            tip = QLabel(
+                "这个密码只用来解开本机的账号密码，丢了就再也解不开——"
+                "请记在你能找回来的地方。",
+                objectName="AccountTip",
+            )
+            tip.setWordWrap(True)
+            lay.addWidget(tip)
+
+        self._error = QLabel("", objectName="SeriesSettingsError")
+        self._error.setWordWrap(True)
+        self._error.hide()
+        lay.addWidget(self._error)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        b_cancel = _button("取消")
+        b_cancel.setMinimumWidth(84)
+        b_cancel.setAutoDefault(False)
+        b_cancel.clicked.connect(self.reject)
+        b_ok = _button("确定", "Primary")
+        b_ok.setMinimumWidth(84)
+        b_ok.setDefault(True)
+        b_ok.clicked.connect(self._ok)
+        row.addWidget(b_cancel)
+        row.addWidget(b_ok)
+        lay.addLayout(row)
+
+        self.setMinimumWidth(440)
+        self.adjustSize()
+        self.add_edge()
+        self.old_edit.setFocus() if hasattr(self, "old_edit") else self.new_edit.setFocus()
+
+    def _fail(self, text: str) -> None:
+        self._error.setText(text)
+        self._error.show()
+
+    def _ok(self) -> None:
+        try:
+            if self.mode == self.MODE_UNLOCK:
+                if not self.vault.unlock(self.old_edit.text()):
+                    self._fail("解析密码不对，再试一次。")
+                    return
+            elif self.mode == self.MODE_CREATE:
+                new = self.new_edit.text()
+                if len(new) < MIN_LENGTH:
+                    self._fail(f"至少 {MIN_LENGTH} 位。")
+                    return
+                if new != self.confirm_edit.text():
+                    self._fail("两次输入不一致。")
+                    return
+                self.vault.set_password(new)
+            else:
+                new = self.new_edit.text()
+                if len(new) < MIN_LENGTH:
+                    self._fail(f"至少 {MIN_LENGTH} 位。")
+                    return
+                if new != self.confirm_edit.text():
+                    self._fail("两次输入不一致。")
+                    return
+                self.vault.change_password(self.old_edit.text(), new)
+        except SecretError as exc:
+            self._fail(str(exc))
+            return
         self.accept()
 
 

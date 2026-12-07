@@ -21,13 +21,15 @@ from PyQt5.QtWidgets import (
 from .activation import preferred_data_dir
 from .instance import LibraryInstance
 from .render import warm_up as _warm_up_render
+from .secrets import SecretVault, current_vault, use_vault
 from .settings import Settings
+from .vault import Vault as DataVault, VaultError
 from .store import Library
 from .ui.main_window import MainWindow
 from .ui.theme import apply_theme
 from .ui.hover_tip import HoverTips
 from .ui.title_bar import BrandPanel, FramelessDialog, app_icon
-from .ui.dialogs import error, info
+from .ui.dialogs import InputDialog, VaultDialog, confirm, error, info
 from .ui.tray import TrayIcon
 
 from . import __version__
@@ -290,14 +292,69 @@ def run():
         # Markdown initialization before unloading the packaged interpreter.
         threading.Thread(target=_warm_up_render, name="HanLinMarkdownWarmup").start()
         settings = Settings(root)
+        vault = SecretVault(settings)
+        use_vault(vault)
         set_text_font(settings.get("font_family", "宋体"))
         apply_theme(app, resolve_theme_mode(settings.get("theme_mode", "light")))
-        return _run_primary(app, root, settings, cli, instance)
+        return _run_primary(app, root, settings, instance)
     finally:
         instance.close()
 
 
-def _run_primary(app, root, settings, cli, instance):
+def _maybe_encrypt_passwords(lib, vault) -> None:
+    """库里有明文账号密码时提醒一次，由用户决定要不要立刻加密。"""
+    try:
+        count = lib.plaintext_password_count()
+    except Exception:
+        return
+    if not count:
+        return
+    if not confirm(
+        None,
+        "账号密码还是明文",
+        f"库里有 {count} 条账号笔记的密码以明文存在 library.json 里，"
+        "任何能打开数据目录的程序都读得到，云同步也会原样上传。\n\n"
+        "现在设一个解析密码把它们加密吗？账号名和备注不受影响，仍然直接可见。",
+        ok_text="设置并加密",
+        cancel_text="以后再说",
+    ):
+        return
+    dlg = VaultDialog(None, vault, VaultDialog.MODE_CREATE)
+    if dlg.exec_() != QDialog.Accepted:
+        return
+    changed = lib.seal_passwords(vault)
+    info(None, "已经加密", f"{changed} 条账号密码改成密文保存了，「查看」时要输入解析密码。")
+
+
+def _unlock_data_vault(root) -> DataVault:
+    """整库加密时先问解析密码；返回的 Vault 已解锁（未启用时原样返回）。"""
+    data_vault = DataVault(root)
+    if not data_vault.enabled():
+        return data_vault
+    for _ in range(3):
+        dlg = InputDialog(
+            None,
+            "解锁数据",
+            "解析密码",
+            placeholder="这个库开了整库加密，输入解析密码才能打开",
+            password=True,
+        )
+        if dlg.exec_() != QDialog.Accepted:
+            raise SystemExit(0)
+        try:
+            data_vault.unlock(dlg.value or "")
+            return data_vault
+        except VaultError:
+            error(None, "解不开", "解析密码不对，再试一次。")
+    raise SystemExit(0)
+
+
+def _run_primary(app, root, settings, instance):
+    vault = current_vault()
+    try:
+        _unlock_data_vault(root)
+    except SystemExit:
+        return 0
     lib = Library(root).load()
     if lib.load_error:
         recover_library(lib)
@@ -341,15 +398,11 @@ def _run_primary(app, root, settings, cli, instance):
     if backup_pending:
         _schedule_backup(lib)
 
+    QTimer.singleShot(1200, lambda: _maybe_encrypt_passwords(lib, vault))
+
     def activate_existing(path):
+        # 导入入口已移除：再次双击图标只把已有窗口拉出来
         tray.show_window()
-        if path and Path(path).exists():
-            def import_when_ready():
-                if app.activeModalWidget() is not None or not win.isEnabled():
-                    QTimer.singleShot(200, import_when_ready)
-                elif not win._quitting:
-                    win._do_import(path)
-            QTimer.singleShot(0, import_when_ready)
 
     instance.set_handler(activate_existing)
     if (root / ".hanlin-portable").is_file():

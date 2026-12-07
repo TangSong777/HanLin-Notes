@@ -48,10 +48,19 @@ import sys
 from ..exporter import (
     check_export_destination, export_markdown_note, export_output, note_markdown,
 )
+from ..secrets import current_vault
 from ..settings import Settings
 from ..store import NOTE_TYPES, TYPE_LABELS, Library, Note
 from ..undo import Command, UndoStack
-from .dialogs import DuplicatesDialog, HistoryDialog, confirm, error, info
+from .dialogs import (
+    DuplicatesDialog,
+    HistoryDialog,
+    InputDialog,
+    VaultDialog,
+    confirm,
+    error,
+    info,
+)
 from .editor import NoteEditor
 from .theme import C, NOTE_COLORS, apply_theme, color_icon, resolve as resolve_theme
 from .title_bar import (
@@ -294,6 +303,101 @@ class MainWindow(QMainWindow):
         column.addWidget(footer)
         return rail
 
+    def _wait_cursor(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _scope():
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                yield
+            finally:
+                QApplication.restoreOverrideCursor()
+
+        return _scope()
+
+    def data_vault_settings(self):
+        """整库加密：把索引和正文都换成密文，或者关掉。"""
+        from ..vault import Vault as DataVault, VaultError
+
+        data_vault = DataVault(self.lib.root)
+        if data_vault.enabled():
+            if not confirm(
+                self,
+                "关闭整库加密",
+                "关掉之后 library.json 和所有笔记正文会重新变回明文，"
+                "任何能打开数据目录的程序都读得到。\n\n确定要关闭吗？",
+                ok_text="关闭加密",
+                danger=True,
+            ):
+                return
+            try:
+                with self._wait_cursor():
+                    data_vault.forget()
+            except VaultError as exc:
+                error(self, "关闭失败", f"{exc}")
+                return
+            info(self, "已关闭", "数据已经还原成明文。想再加密随时可以重新开启。")
+            return
+
+        if not confirm(
+            self,
+            "开启整库加密",
+            "开启后 library.json、笔记正文、历史版本都会变成密文，"
+            "只有输入解析密码才能打开这个库。\n\n"
+            "附件（图片等）不加密，仍可在文件夹里直接打开。\n"
+            "请记牢这个密码：忘了就再也打不开自己的笔记。",
+            ok_text="继续",
+        ):
+            return
+        first = InputDialog(
+            self, "设置解析密码", "解析密码", placeholder="至少 8 位，忘了打不开笔记", password=True
+        )
+        if first.exec_() != QDialog.Accepted:
+            return
+        second = InputDialog(self, "再输一次", "解析密码", placeholder="再输一次确认", password=True)
+        if second.exec_() != QDialog.Accepted:
+            return
+        if first.value != second.value:
+            error(self, "两次不一样", "两次输入的解析密码不一致，没有改动数据。")
+            return
+        try:
+            with self._wait_cursor():
+                count = data_vault.init(first.value or "")
+        except VaultError as exc:
+            error(self, "加密失败", f"{exc}")
+            return
+        info(
+            self,
+            "已开启整库加密",
+            f"{count} 个文件已经加密。下次启动要先输入解析密码才能打开。",
+        )
+
+    def vault_settings(self):
+        """解析密码：设置 / 修改 / 立即把明文密码加密。"""
+        vault = current_vault()
+        if vault is None:
+            error(self, "密码模块没准备好", "重启程序再试。")
+            return
+        plaintext = self.lib.plaintext_password_count()
+        if not vault.enabled:
+            mode = VaultDialog.MODE_CREATE
+            reason = "设一个解析密码，之后查看账号密码时要输入它。"
+        else:
+            mode = VaultDialog.MODE_CHANGE
+            reason = "改解析密码。改之前要先输一次当前的；改完旧密文就解不开了。"
+            if plaintext:
+                reason += f"\n库里还有 {plaintext} 条明文密码，改完会一并加密。"
+        dlg = VaultDialog(self, vault, mode, reason=reason)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        changed = self.lib.seal_passwords(vault)
+        if changed:
+            self._reload_notes()
+            info(self, "已经加密", f"{changed} 条账号密码改成密文保存了。")
+        else:
+            info(self, "已保存", "解析密码已更新。")
+
     def _build_data_menu(self):
         menu = QMenu(self)
         self._undo_menu = menu
@@ -305,6 +409,8 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction("打开数据文件夹", self.open_data_dir)
         menu.addAction("备份与恢复…", self.backup_dialog)
+        menu.addAction("账号密码保护…", self.vault_settings)
+        menu.addAction("整库加密…", self.data_vault_settings)
         menu.addSeparator()
         maintenance = menu.addMenu("整理数据")
         maintenance.addAction("已删除的主题…", self.trash_topics_dialog)

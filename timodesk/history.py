@@ -72,10 +72,18 @@ def _now_iso() -> str:
 class NoteHistory:
     """`Data/history/` 的读写。"""
 
-    def __init__(self, root: str | os.PathLike, keep: int = KEEP_PER_NOTE, merge: int = MERGE_SECONDS):
+    def __init__(
+        self,
+        root: str | os.PathLike,
+        keep: int = KEEP_PER_NOTE,
+        merge: int = MERGE_SECONDS,
+        vault=None,
+    ):
         self.root = Path(root)
         self.keep = keep
         self.merge = merge
+        # 整库加密开启时，历史里的正文同样要加解密
+        self.vault = vault
 
     @property
     def dir(self) -> Path:
@@ -92,7 +100,7 @@ class NoteHistory:
         out: list[Version] = []
         for p in d.glob("*.json"):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
+                data = json.loads(self._read(p))
             except (OSError, ValueError):
                 continue
             out.append(
@@ -116,7 +124,7 @@ class NoteHistory:
         for name in sorted((p.name for p in d.glob("*.json")), reverse=True):
             path = d / name
             try:
-                return path, json.loads(path.read_text(encoding="utf-8"))
+                return path, json.loads(self._read(path))
             except (OSError, ValueError):
                 continue
         return None
@@ -124,7 +132,7 @@ class NoteHistory:
     def read(self, note_id: str, stamp: str) -> dict | None:
         p = self.note_dir(note_id) / f"{stamp}.json"
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            return json.loads(self._read(p))
         except (OSError, ValueError):
             return None
 
@@ -175,10 +183,19 @@ class NoteHistory:
         self._prune(note.id)
         return True
 
+    def _read(self, path: Path) -> str:
+        if self.vault is not None and self.vault.enabled():
+            return self.vault.read_bytes(path).decode("utf-8")
+        return path.read_text(encoding="utf-8")
+
     def _write(self, path: Path, data: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(data, ensure_ascii=False)
+        if self.vault is not None and self.vault.enabled():
+            self.vault.write_text(path, text)
+            return
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8", newline="\n")
+        tmp.write_text(text, encoding="utf-8", newline="\n")
         try:
             os.replace(tmp, path)
         except OSError:

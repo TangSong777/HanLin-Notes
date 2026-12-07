@@ -66,6 +66,8 @@ from PyQt5.QtWidgets import (
 
 from ..render import TASK_RE, render
 from ..store import date_countdown, TYPE_LABELS, Library, Note
+from ..secrets import SecretError, current_vault
+from .dialogs import VaultDialog, confirm
 from .dialogs import error as dlg_error
 from .theme import C, ChoiceBox, NOTE_COLORS, READING_SIZE, color_icon, reading_font
 from .thumbnails import file_revision, rounded_thumbnail
@@ -730,31 +732,50 @@ class NoteEditor(QWidget):
         columns.setSpacing(14)
         login_card, login = self._field_card("登录凭据")
 
-        for label, attr, secret in (("账号", "account_edit", False), ("密码", "password_edit", True)):
-            login.addWidget(QLabel(label, objectName="FieldLabel"))
-            row = QHBoxLayout()
-            row.setSpacing(5)
-            line = QLineEdit()
-            line.setPlaceholderText("未填写")
-            line.textChanged.connect(self._on_field_changed)
-            setattr(self, attr, line)
-            row.addWidget(line, 1)
-            if secret:
-                line.setEchoMode(QLineEdit.Password)
-                self.password_toggle = QToolButton()
-                self.password_toggle.setText("显示")
-                self.password_toggle.setCheckable(True)
-                self.password_toggle.setToolTip("显示或隐藏密码")
-                self.password_toggle.toggled.connect(self._toggle_password)
-                row.addWidget(self.password_toggle)
-            copy = QToolButton()
-            copy.setText("复制")
-            copy.setAccessibleName(f"复制{label}")
-            copy.clicked.connect(lambda _=False, field=line: self._copy(field.text()))
-            row.addWidget(copy)
-            login.addLayout(row)
+        login.addWidget(QLabel("账号", objectName="FieldLabel"))
+        account_row = QHBoxLayout()
+        account_row.setSpacing(5)
+        self.account_edit = QLineEdit()
+        self.account_edit.setPlaceholderText("未填写")
+        self.account_edit.textChanged.connect(self._on_field_changed)
+        account_row.addWidget(self.account_edit, 1)
+        copy_account = QToolButton()
+        copy_account.setText("复制")
+        copy_account.setAccessibleName("复制账号")
+        copy_account.clicked.connect(lambda _=False: self._copy(self.account_edit.text()))
+        account_row.addWidget(copy_account)
+        login.addLayout(account_row)
+
+        login.addWidget(QLabel("密码", objectName="FieldLabel"))
+        pw_row = QHBoxLayout()
+        pw_row.setSpacing(5)
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.Password)
+        self.password_edit.setPlaceholderText("未设置")
+        self.password_edit.textChanged.connect(self._on_password_typed)
+        pw_row.addWidget(self.password_edit, 1)
+        self.btn_pw_view = QToolButton()
+        self.btn_pw_view.setText("查看")
+        self.btn_pw_view.setToolTip("输入解析密码后显示明文")
+        self.btn_pw_view.clicked.connect(self._view_password)
+        pw_row.addWidget(self.btn_pw_view)
+        self.btn_pw_edit = QToolButton()
+        self.btn_pw_edit.setText("设置")
+        self.btn_pw_edit.setToolTip("换一条新密码")
+        self.btn_pw_edit.clicked.connect(self._edit_password)
+        pw_row.addWidget(self.btn_pw_edit)
+        copy_pw = QToolButton()
+        copy_pw.setText("复制")
+        copy_pw.setAccessibleName("复制密码")
+        copy_pw.clicked.connect(self._copy_password)
+        pw_row.addWidget(copy_pw)
+        login.addLayout(pw_row)
+        self._pw_state = "masked"
+        self._pw_timer = QTimer(self)
+        self._pw_timer.setSingleShot(True)
+        self._pw_timer.timeout.connect(self._hide_password)
         self.account_tip = QLabel(
-            "密码以明文保存在本机 library.json 中，导出时也会写入 accounts.csv。",
+            "账号名与备注是明文，随手可看；密码用解析密码加密后保存，查看时要再输一次。",
             objectName="AccountTip",
         )
         self.account_tip.setWordWrap(True)
@@ -769,9 +790,128 @@ class NoteEditor(QWidget):
         columns.addWidget(remark_card, 2, Qt.AlignTop)
         self.stack.addWidget(self.page_account)
 
-    def _toggle_password(self, showing: bool):
-        self.password_edit.setEchoMode(QLineEdit.Normal if showing else QLineEdit.Password)
-        self.password_toggle.setText("隐藏" if showing else "显示")
+    # ---- 账号密码：看得到、但要有解析密码 ----
+    def _sync_pw_placeholder(self):
+        n = self.note
+        has = bool(n and n.password)
+        self.password_edit.setPlaceholderText(
+            "已加密保存，点「查看」并输入解析密码" if has else "未设置"
+        )
+        self.btn_pw_view.setEnabled(has)
+        self.btn_pw_edit.setText("修改" if has else "设置")
+
+    def _reset_password_widget(self):
+        self._pw_timer.stop()
+        self._pw_state = "masked"
+        self._loading = True
+        self.password_edit.clear()
+        self.password_edit.setEchoMode(QLineEdit.Password)
+        self._loading = False
+        self.btn_pw_view.setText("查看")
+        self._sync_pw_placeholder()
+
+    def _on_password_typed(self):
+        if self._loading or not self.note or self.note.type != "account":
+            return
+        if self._pw_state != "edit":
+            return
+        self.note.password_plain = self.password_edit.text()
+        self._emit()
+
+    def _ensure_vault(self) -> bool:
+        vault = current_vault()
+        if vault is None:
+            dlg_error(self.window(), "密码模块没准备好", "重启程序再试。")
+            return False
+        if vault.enabled:
+            return True
+        if not confirm(
+            self.window(),
+            "先设一个解析密码",
+            "账号密码要加密保存，得先有一个解析密码。\n"
+            "它只用来解开本机的账号密码，忘了就解不开，请记在找得回来的地方。",
+            ok_text="设置",
+        ):
+            return False
+        dlg = VaultDialog(self.window(), vault, VaultDialog.MODE_CREATE)
+        if dlg.exec_() != QDialog.Accepted:
+            return False
+        if self.lib is not None:
+            self.lib.seal_passwords(vault)
+        return True
+
+    def _unlock_vault(self, reason: str) -> bool:
+        vault = current_vault()
+        if vault is None or not vault.enabled:
+            return self._ensure_vault()
+        if vault.unlocked:
+            return True
+        dlg = VaultDialog(self.window(), vault, VaultDialog.MODE_UNLOCK, reason=reason)
+        if dlg.exec_() != QDialog.Accepted:
+            return False
+        return vault.unlocked
+
+    def _view_password(self):
+        n = self.note
+        if n is None or n.type != "account":
+            return
+        if not n.password:
+            self._edit_password()
+            return
+        if not self._unlock_vault("查看密码需要解析密码。"):
+            return
+        vault = current_vault()
+        try:
+            plain = vault.unseal(n.password, n.id)
+        except SecretError as exc:
+            dlg_error(self.window(), "解不开这段密码", str(exc))
+            return
+        self._pw_timer.stop()
+        self._loading = True
+        self.password_edit.setText(plain)
+        self.password_edit.setEchoMode(QLineEdit.Normal)
+        self._loading = False
+        self._pw_state = "shown"
+        self.btn_pw_view.setText("隐藏")
+        self._pw_timer.start(45_000)
+
+    def _hide_password(self):
+        if self._pw_state != "shown":
+            return
+        self._reset_password_widget()
+
+    def _edit_password(self):
+        n = self.note
+        if n is None or n.type != "account":
+            return
+        if not self._ensure_vault():
+            return
+        if n.password and not self._unlock_vault("改密码前先解锁一次。"):
+            return
+        self._pw_timer.stop()
+        self._loading = True
+        self.password_edit.clear()
+        self.password_edit.setEchoMode(QLineEdit.Password)
+        self.password_edit.setPlaceholderText("输入新密码，留空表示清除")
+        self._loading = False
+        self._pw_state = "edit"
+        self.btn_pw_view.setText("查看")
+        self.password_edit.setFocus()
+
+    def _copy_password(self):
+        n = self.note
+        if n is None or n.type != "account" or not n.password:
+            return
+        if self._pw_state == "shown":
+            self._copy(self.password_edit.text())
+            return
+        if not self._unlock_vault("复制密码需要解析密码。"):
+            return
+        vault = current_vault()
+        try:
+            self._copy(vault.unseal(n.password, n.id))
+        except SecretError as exc:
+            dlg_error(self.window(), "解不开这段密码", str(exc))
 
     def _build_link_page(self):
         self.page_link = QWidget()
@@ -884,7 +1024,7 @@ class NoteEditor(QWidget):
 
         self.top_bar.show()
         self.status_bar.show()
-        self.password_toggle.setChecked(False)
+        self._reset_password_widget()
         self.badge.setText(TYPE_LABELS.get(note.type, "笔记"))
         self.title_edit.blockSignals(True)
         self.title_edit.setText(note.title or "")
@@ -1053,7 +1193,6 @@ class NoteEditor(QWidget):
         n = self.note
         if n.type == "account":
             n.account = self.account_edit.text()
-            n.password = self.password_edit.text()
             n.remark = self.remark_edit.text()
         elif n.type == "link":
             n.url = self.url_edit.text() or None
@@ -1126,8 +1265,13 @@ class NoteEditor(QWidget):
             n.description = self.date_desc.toPlainText().strip() or None
         elif n.type == "account":
             n.account = self.account_edit.text()
-            n.password = self.password_edit.text()
             n.remark = self.remark_edit.text()
+            if self._pw_state == "edit":
+                vault = current_vault()
+                plain = self.password_edit.text()
+                if vault is not None and vault.unlocked:
+                    n.password = vault.seal(plain, n.id) if plain else ""
+                    n.password_plain = plain
         elif n.type == "date":
             n.date = {
                 "type": self.date_type.currentIndex(),
