@@ -565,6 +565,7 @@ class MainWindow(QMainWindow):
         self.editor.requestNewNote.connect(self.new_note)
         self.editor.actionsRequested.connect(self._show_document_actions)
         column.addWidget(self.editor, 1)
+        self.editor.hook_window(self)
         scroll = QScrollArea()
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setWidgetResizable(True)

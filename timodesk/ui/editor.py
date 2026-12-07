@@ -774,6 +774,12 @@ class NoteEditor(QWidget):
         self._pw_timer = QTimer(self)
         self._pw_timer.setSingleShot(True)
         self._pw_timer.timeout.connect(self._hide_password)
+        # 复制走的明文别一直躺在剪贴板里：60 秒后清掉（内容被换过就不动）
+        self._copied_secret = ""
+        self._clip_timer = QTimer(self)
+        self._clip_timer.setSingleShot(True)
+        self._clip_timer.timeout.connect(self._clear_clipboard_secret)
+        self._window_hooked = False
         self.account_tip = QLabel(
             "账号名与备注是明文，随手可看；密码用解析密码加密后保存，查看时要再输一次。",
             objectName="AccountTip",
@@ -803,10 +809,14 @@ class NoteEditor(QWidget):
     def _reset_password_widget(self):
         self._pw_timer.stop()
         self._pw_state = "masked"
+        # 这里不要直接写 self._loading：调用方（set_note）可能正处在批量加载中，
+        # 被改成 False 后后续 setText 会触发 _emit，把半加载的状态存回去。
+        previous = self._loading
         self._loading = True
         self.password_edit.clear()
         self.password_edit.setEchoMode(QLineEdit.Password)
-        self._loading = False
+        self.password_edit.setReadOnly(False)
+        self._loading = previous
         self.btn_pw_view.setText("查看")
         self._sync_pw_placeholder()
 
@@ -870,6 +880,8 @@ class NoteEditor(QWidget):
         self._loading = True
         self.password_edit.setText(plain)
         self.password_edit.setEchoMode(QLineEdit.Normal)
+        # 显示的是给眼睛看的，不允许顺手改：改密码要走「修改」
+        self.password_edit.setReadOnly(True)
         self._loading = False
         self._pw_state = "shown"
         self.btn_pw_view.setText("隐藏")
@@ -892,6 +904,7 @@ class NoteEditor(QWidget):
         self._loading = True
         self.password_edit.clear()
         self.password_edit.setEchoMode(QLineEdit.Password)
+        self.password_edit.setReadOnly(False)
         self.password_edit.setPlaceholderText("输入新密码，留空表示清除")
         self._loading = False
         self._pw_state = "edit"
@@ -904,14 +917,59 @@ class NoteEditor(QWidget):
             return
         if self._pw_state == "shown":
             self._copy(self.password_edit.text())
+            self._arm_clipboard_clear(self.password_edit.text())
             return
         if not self._unlock_vault("复制密码需要解析密码。"):
             return
         vault = current_vault()
         try:
-            self._copy(vault.unseal(n.password, n.id))
+            plain = vault.unseal(n.password, n.id)
         except SecretError as exc:
             dlg_error(self.window(), "解不开这段密码", str(exc))
+            return
+        self._copy(plain)
+        self._arm_clipboard_clear(plain)
+
+    def _arm_clipboard_clear(self, secret: str):
+        """复制走密码后 60 秒把它从剪贴板撤掉（期间被换成别的内容就不动）。"""
+        self._copied_secret = secret or ""
+        if self._copied_secret:
+            self._clip_timer.start(60_000)
+
+    def _clear_clipboard_secret(self):
+        if not self._copied_secret:
+            return
+        from PyQt5.QtWidgets import QApplication
+
+        board = QApplication.clipboard()
+        if board.text() == self._copied_secret:
+            board.clear()
+            self.save_state.setText("剪贴板已清空")
+            QTimer.singleShot(1200, lambda: self.save_state.setText(""))
+        self._copied_secret = ""
+
+    def hook_window(self, host):
+        """由主窗口在搭好界面后调用：把失活事件转进来。
+
+        不在 showEvent 里自己找父窗口——editor 显示时父链可能还没接上主窗口，
+        挂载会静默失败（实测 showEvent 里拿到的 window() 仍是自己）。
+        """
+        if host is None or host is self or self._window_hooked:
+            return
+        host.installEventFilter(self)
+        self._window_hooked = True
+        self._host = host
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        # 切到别的程序就立刻把明文收起来，别让「查看」的结果一直摆在屏幕上
+        if (
+            self._window_hooked
+            and watched is getattr(self, "_host", None)
+            and event.type() == QEvent.WindowDeactivate
+            and self._pw_state == "shown"
+        ):
+            self._hide_password()
+        return super().eventFilter(watched, event)
 
     def _build_link_page(self):
         self.page_link = QWidget()
@@ -1086,7 +1144,10 @@ class NoteEditor(QWidget):
             self.date_desc.blockSignals(False)
             self._update_date_card()
         elif note.type == "account":
-            for w, v in ((self.account_edit, note.account), (self.password_edit, note.password), (self.remark_edit, note.remark)):
+            # 密码框交给 _reset_password_widget 管：这里只填明文可读的账号与备注。
+            # 绝不能把 password 字段（此时是 HLP1 密文）塞进输入框——那会把密文摆在界面上，
+            # 用户框选复制就能拿到整串密文，点「查看」反而还要再输一次解析密码。
+            for w, v in ((self.account_edit, note.account), (self.remark_edit, note.remark)):
                 w.blockSignals(True)
                 w.setText(v or "")
                 w.blockSignals(False)
