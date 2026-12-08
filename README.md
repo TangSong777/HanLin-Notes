@@ -16,7 +16,7 @@
 
 | | |
 | --- | --- |
-| 版本 | `1.2.0` |
+| 版本 | `1.3.0` |
 | 运行环境 | Windows 10 / 11 64 位 |
 | 发布产物 | `HanLinNotes-<版本>.exe`（Release 资产），本地构建输出 `HanLin-Notes-Setup-<版本>.exe` |
 | 许可证 | MIT |
@@ -205,7 +205,7 @@ tests/             测试与合成样例
 
 - 分支模型：`snapshot` 是日常工作分支，`master` 只接受 `git merge --ff-only snapshot`，发版时打 tag 并发布 Release。
 - 每次改动追加一条到 `PENDING-CHANGES.md`，发版时汇总进 `CHANGELOG.md`。
-- 当前版本 `1.2.0`，版本历史见 [CHANGELOG.md](CHANGELOG.md)。
+- 当前版本 `1.3.0`，版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 致谢与许可
 
