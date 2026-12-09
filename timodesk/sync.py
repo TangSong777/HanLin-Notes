@@ -63,6 +63,7 @@ import ctypes
 import ctypes.wintypes as _wt
 import hashlib
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -312,8 +313,11 @@ class SyncConfig:
             raise SyncError("server_url 不能包含用户名/密码，请改用配对令牌")
         if parts.query or parts.fragment:
             raise SyncError("server_url 不能包含查询串或锚点")
-        if parts.scheme == "http" and not _is_loopback_host(parts.hostname or ""):
-            raise SyncError("云同步服务器必须使用 HTTPS，本机测试除外。")
+        if parts.scheme == "http" and not (
+            _is_loopback_host(parts.hostname or "")
+            or _is_private_host(parts.hostname or "")
+        ):
+            raise SyncError("云同步服务器必须使用 HTTPS，仅本机与内网地址例外。")
         if self.timeout <= 0:
             raise SyncError("timeout 必须大于 0")
         if self.max_retries < 0:
@@ -489,6 +493,22 @@ def _is_loopback_host(host: str) -> bool:
     if host in {"localhost", "127.0.0.1", "::1", "[::1]"}:
         return True
     return host.startswith("127.")
+
+
+def _is_private_host(host: str) -> bool:
+    """RFC1918 私网、链路本地与 CGNAT（ZeroTier 192.168.x、Tailscale 100.64.x 等）。"""
+    host = (host or "").strip().lower().strip("[]")
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(
+        addr.is_private
+        or addr.is_link_local
+        or addr in ipaddress.ip_network("100.64.0.0/10")
+    )
 
 
 def normalize_server_url(url: str) -> str:
