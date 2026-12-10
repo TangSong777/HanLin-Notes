@@ -18,8 +18,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# 这几个要用真实平台跑：离屏模式下 Qt 找不到字体，布局与排版相关的断言会失真
-REAL_PLATFORM_TESTS = {"test_pdf.py", "test_ui.py"}
+# 字体布局和安装后的窗口可见性需要使用真实平台。
+REAL_PLATFORM_TESTS = {"test_pdf.py", "test_portable.py", "test_ui.py"}
 
 
 def main() -> int:
