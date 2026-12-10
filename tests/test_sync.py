@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -25,6 +26,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -66,6 +68,62 @@ def find_node() -> str:
         if Path(path).is_file():
             return path
     raise RuntimeError("找不到 node 可执行文件，无法启动同步服务端")
+
+
+class TestSyncReleaseValidation(unittest.TestCase):
+    def test_http_accepts_private_ip_literals_only(self):
+        for host in ("localhost", "127.0.0.2", "192.168.10.15", "100.64.10.15", "[fd00::15]"):
+            with self.subTest(host=host):
+                self.assertEqual(SyncConfig(server_url=f"http://{host}").server_url, f"http://{host}")
+        for host in ("127.example.invalid", "8.8.8.8", "0.0.0.0", "192.0.2.10", "[::]"):
+            with self.subTest(host=host), self.assertRaises(SyncError):
+                SyncConfig(server_url=f"http://{host}")
+
+    def test_empty_blob_must_have_the_empty_sha256(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = SyncClient(SyncConfig(server_url="https://sync.example.invalid",
+                                          credential_path=root / "credential.bin"),
+                                data_dir=root / "local")
+            entry = {"path": "notes/fixture.md", "size": 0, "sha256": "0" * 64}
+            with self.assertRaises(BlobVerifyError):
+                client._download_commit(root / "stage", [entry], "fixture-token")
+            entry["sha256"] = hashlib.sha256(b"").hexdigest()
+            with patch.object(client._http, "download_blob") as download:
+                self.assertEqual(client._download_commit(root / "stage", [entry], "fixture-token"), 0)
+                download.assert_not_called()
+            self.assertEqual((root / "stage" / entry["path"]).read_bytes(), b"")
+
+    def test_local_blob_reuse_validates_the_staged_copy_and_mirrors_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = SyncClient(SyncConfig(server_url="https://sync.example.invalid",
+                                          credential_path=root / "credential.bin"),
+                                data_dir=root / "local")
+            content = b"same content"
+            paths = ["notes/first.md", "notes/second.md"]
+            local = root / "local" / paths[1]
+            local.parent.mkdir(parents=True)
+            local.write_bytes(content)
+            sha = hashlib.sha256(content).hexdigest()
+            entries = [{"path": name, "size": len(content), "sha256": sha} for name in paths]
+            with patch.object(client._http, "download_blob") as download:
+                self.assertEqual(client._download_commit(root / "stage", entries, "fixture-token"), 0)
+                download.assert_not_called()
+            for name in paths:
+                self.assertEqual((root / "stage" / name).read_bytes(), content)
+
+            local.write_bytes(b"x" * len(content))
+
+            def serve_blob(_sha, _token, destination, *, expected_size):
+                self.assertEqual(expected_size, len(content))
+                return destination.write_bytes(content)
+
+            with patch.object(client._http, "download_blob", side_effect=serve_blob) as download:
+                self.assertEqual(client._download_commit(root / "retry", entries, "fixture-token"), len(content))
+                download.assert_called_once()
+            for name in paths:
+                self.assertEqual((root / "retry" / name).read_bytes(), content)
 
 
 class SyncServer:

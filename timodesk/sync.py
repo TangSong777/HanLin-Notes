@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 import ctypes.wintypes as _wt
 import hashlib
@@ -488,26 +489,29 @@ def _iter_sync_files(root: Path) -> Iterator[tuple[str, Path]]:
                 yield path.relative_to(root).as_posix(), path
 
 
+def _literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
 def _is_loopback_host(host: str) -> bool:
-    host = (host or "").strip().lower()
-    if host in {"localhost", "127.0.0.1", "::1", "[::1]"}:
-        return True
-    return host.startswith("127.")
+    addr = _literal_ip(host)
+    return host == "localhost" or (addr is not None and addr.is_loopback)
+
+
+_PRIVATE_HTTP_NETWORKS = tuple(
+    ipaddress.ip_network(block) for block in
+    ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+)
 
 
 def _is_private_host(host: str) -> bool:
-    """RFC1918 私网、链路本地与 CGNAT（ZeroTier 192.168.x、Tailscale 100.64.x 等）。"""
-    host = (host or "").strip().lower().strip("[]")
-    if not host:
-        return False
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return bool(
-        addr.is_private
-        or addr.is_link_local
-        or addr in ipaddress.ip_network("100.64.0.0/10")
+    """Allow literal private, shared or link-local addresses for self-hosted sync."""
+    addr = _literal_ip(host)
+    return addr is not None and (
+        addr.is_link_local or any(addr in network for network in _PRIVATE_HTTP_NETWORKS)
     )
 
 
@@ -1121,6 +1125,14 @@ class CredentialStore:
 
 _JSON_RESPONSE_LIMIT = 8 * 1024 * 1024
 _DOWNLOAD_CHUNK = 256 * 1024
+#: 首次全量拉取的并发下载数。_HttpClient 每请求新建连接，可安全并发；
+#: 经 Cloudflare 隧道单请求 TTFB 约 1s，8 并发把 1000+ 文件从十几分钟压到
+#: 一两分钟量级。上限取 8 是兼顾隧道吞吐与对端限流（rateDevice 4000/窗口）。
+_DOWNLOAD_PARALLEL = 8
+#: 首次全量上传的并发数。blob 按 sha256 去重后单独 PUT，彼此独立，
+#: 8 并发把几百个 blob 的串行 TTFB 压到一个量级以内；服务端限流
+#: rateDevice=4000/窗口足够容纳。
+_UPLOAD_PARALLEL = 8
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _OCTET_STREAM = "application/octet-stream"
 _JSON_CONTENT_TYPE = "application/json"
@@ -1454,7 +1466,7 @@ def _manifest_matches(local: dict[str, tuple[str, int]], files: Any) -> bool:
         path = item.get("path")
         sha = item.get("sha256")
         size = item.get("size")
-        if not isinstance(path, str) or not isinstance(sha, str) or not isinstance(size, int):
+        if not isinstance(path, str) or not isinstance(sha, str) or type(size) is not int:
             return False
         if path in remote:
             return False
@@ -1790,6 +1802,14 @@ class SyncClient:
                         "deduplicated": result.deduplicated}
             return {"state": "same" if result.unchanged else "pushed", "commit": result.commit_id}
         if state == "behind" and remote:
+            if _manifest_matches(local, remote_files):
+                library = json.loads((self.data_dir / SYNC_FILE).read_text(encoding="utf-8"))
+                if not _duplicate_notes(library, {path: sha for path, (sha, _) in local.items()}):
+                    # 仅基准丢失且两端内容一致，可以直接确认这次同步。
+                    self._update_credential(
+                        {"baseCommit": str(remote["id"]), "lastSyncAt": _utc_now_iso()}
+                    )
+                    return {"state": "same", "commit": str(remote["id"])}
             result = self.pull(str(remote["id"]), before_apply=before_apply, expected_local=local)
             return {"state": "pulled" if result.changed else "same", "commit": result.commit_id,
                     "deduplicated": result.deduplicated}
@@ -2017,15 +2037,36 @@ class SyncClient:
                 existed = 0
                 sent = set()
                 path_map = snapshot.path_map()
+                blobs: list[Any] = []
                 for entry in snapshot.entries:
                     if entry.sha256 in sent:
                         continue
                     sent.add(entry.sha256)
-                    blob_status = self._upload_blob(entry, path_map[entry.path], token)
-                    if blob_status == 201:
-                        uploaded += 1
-                    else:
-                        existed += 1
+                    blobs.append(entry)
+                if blobs:
+                    upload_errors: list[BaseException] = []
+                    workers = min(_UPLOAD_PARALLEL, len(blobs))
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = {
+                            pool.submit(self._upload_blob, entry, path_map[entry.path], token): entry
+                            for entry in blobs
+                        }
+                        for future in as_completed(futures):
+                            if future.cancelled():
+                                continue
+                            try:
+                                blob_status = future.result()
+                            except BaseException as exc:  # noqa: BLE001 - 统一交给调用方处理
+                                upload_errors.append(exc)
+                                for pending_future in futures:
+                                    pending_future.cancel()
+                                continue
+                            if blob_status == 201:
+                                uploaded += 1
+                            else:
+                                existed += 1
+                    if upload_errors:
+                        raise upload_errors[0]
                 body: dict[str, Any] = {
                     "parent": parent,
                     "opId": resolved_op,
@@ -2439,9 +2480,14 @@ class SyncClient:
         return False
 
     def _download_commit(self, stage: Path, files: list[dict[str, Any]], token: str) -> int:
+        """按清单把 blob 并发下载到暂存目录，返回实际下载字节数。
+
+        同一 sha256 只下载一次，其余路径用本地复制；_HttpClient 每个请求新建
+        连接，所以线程池并发是安全的。任一文件失败会取消尚未开始的任务并把
+        首个异常抛给调用方（调用方丢弃整个暂存目录重来）。
+        """
         seen: set[str] = set()
-        downloaded: dict[str, tuple[Path, int]] = {}
-        total = 0
+        plan: dict[str, tuple[int, list[tuple[str, Path]]]] = {}
         for item in files:
             raw_path = item.get("path")
             rel = _normalize_rel_path(str(raw_path or ""))
@@ -2464,14 +2510,62 @@ class SyncClient:
                 )
             destination = _safe_join(stage, rel)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if sha in downloaded:
-                source, original_size = downloaded[sha]
+            if sha in plan:
+                original_size, paths = plan[sha]
                 if size != original_size:
                     raise InvalidCommitError(f"相同摘要的文件大小不一致：{rel}")
-                shutil.copyfile(source, destination)
+                paths.append((rel, destination))
             else:
-                total += self._http.download_blob(sha, token, destination, expected_size=size)
-                downloaded[sha] = destination, size
+                plan[sha] = (size, [(rel, destination)])
+
+        pending: list[tuple[str, Path, int]] = []
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        for sha, (size, paths) in plan.items():
+            _, destination = paths[0]
+            if size == 0:
+                if sha != empty_sha:
+                    raise BlobVerifyError(f"空文件的 SHA-256 与清单不符：{paths[0][0]}")
+                destination.write_bytes(b"")
+                continue
+            for rel, _ in paths:
+                local = _safe_join(self.data_dir, rel)
+                try:
+                    if not local.is_file() or local.stat().st_size != size:
+                        continue
+                    shutil.copyfile(local, destination)
+                    if destination.stat().st_size == size and _sha256_file(destination) == sha:
+                        break
+                except OSError:
+                    pass
+            else:
+                pending.append((sha, destination, size))
+        total = 0
+        if pending:
+            errors: list[BaseException] = []
+            workers = min(_DOWNLOAD_PARALLEL, len(pending))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(
+                        self._http.download_blob, sha, token, destination,
+                        expected_size=size,
+                    )
+                    for sha, destination, size in pending
+                ]
+                for future in as_completed(futures):
+                    if future.cancelled():
+                        continue
+                    try:
+                        total += future.result()
+                    except BaseException as exc:  # noqa: BLE001 - 统一交给调用方处理
+                        errors.append(exc)
+                        for pending_future in futures:
+                            pending_future.cancel()
+            if errors:
+                raise errors[0]
+        for _, paths in plan.values():
+            _, first = paths[0]
+            for _, destination in paths[1:]:
+                shutil.copyfile(first, destination)
         return total
 
     def _validate_staged_library(self, stage: Path, files: list[dict[str, Any]]) -> dict[str, Any]:

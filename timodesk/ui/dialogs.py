@@ -586,8 +586,6 @@ class BackupDialog(FramelessDialog):
 class SettingsDialog(FramelessDialog):
     """系列设置。字段留在对话框内，保存时一起写入。"""
 
-    RADIUS = 10
-
     def __init__(self, parent, settings, theme_mode: str, sort_mode: str, section_index=0):
         super().__init__(parent, "设置")
         from PyQt5.QtCore import QSize
