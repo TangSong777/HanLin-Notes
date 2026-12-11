@@ -13,7 +13,8 @@ from timodesk.settings import Settings
 from timodesk.store import Library
 from timodesk.ui.dialogs import SettingsDialog
 from timodesk.ui.main_window import MainWindow
-from timodesk.ui.theme import C, READING_SIZE, available_text_fonts
+from timodesk.ui import motion, theme
+from timodesk.ui.theme import C, available_text_fonts
 
 ROOT = Path("worklib_set")
 shutil.rmtree(ROOT, ignore_errors=True)
@@ -43,15 +44,22 @@ check("继承无边框对话框", type(dlg).__mro__[1].__name__ == "FramelessDia
 check("读取外观初值", dlg.cmb_theme.currentData() == "dark")
 check("读取排序初值", dlg.cmb_sort.currentData() == "title")
 check("回收站默认 0", dlg.spin_trash.value() == 0)
+check("新外观和滚轮设置默认值", dlg.spin_font_size.value() == 16
+      and dlg.chk_animations.isChecked() and dlg.cmb_wheel.currentData() == 1.0)
 
 dlg.spin_trash.setValue(45)
 dlg.cmb_theme.setCurrentIndex(dlg.cmb_theme.findData("light"))
 dlg.cmb_sort.setCurrentIndex(dlg.cmb_sort.findData("created"))
+dlg.spin_font_size.setValue(20)
+dlg.chk_animations.setChecked(False)
+dlg.cmb_wheel.setCurrentIndex(dlg.cmb_wheel.findData(0.75))
 dlg.apply()
 check("写入回收站天数", st.get("trash_days") == 45)
 check("写入外观", st.get("theme_mode") == "light")
 check("写入排序", st.get("sort_mode") == "created")
 check("标记主题变更", dlg.theme_changed is True)
+check("外观和滚轮设置一起持久保存", Settings(ROOT).get("reading_size") == 20
+      and st.get("animations_enabled") is False and st.get("wheel_multiplier") == 0.75)
 
 st.set("theme_mode", "light")
 dlg2 = SettingsDialog(None, st, "light", "created")
@@ -62,8 +70,12 @@ before = st.path.read_bytes()
 dlg2.cmb_theme.setCurrentIndex(dlg2.cmb_theme.findData("dark"))
 dlg2.cmb_sort.setCurrentIndex(dlg2.cmb_sort.findData("title"))
 dlg2.spin_trash.setValue(3)
+dlg2.spin_font_size.setValue(24)
+dlg2.chk_animations.setChecked(True)
+dlg2.cmb_wheel.setCurrentIndex(dlg2.cmb_wheel.findData(1.5))
 dlg2.reject()
-check("取消不写入颜色、排序或清理周期", st.path.read_bytes() == before and st.get("theme_mode") == "light")
+check("取消保留全部设置", st.path.read_bytes() == before and st.get("theme_mode") == "light"
+      and st.get("reading_size") == 20 and st.get("animations_enabled") is False)
 
 with patch("timodesk.settings.os.replace", side_effect=PermissionError("测试：文件被占用")):
     dlg2.accept()
@@ -77,7 +89,16 @@ with patch("timodesk.settings.os.replace", side_effect=PermissionError("测试�
 
 dlg2.accept()
 check("解除占用后可重试草稿", st.get("theme_mode") == "dark" and st.get("trash_days") == 3)
+check("重试保存新增设置", st.get("reading_size") == 24 and st.get("animations_enabled") is True
+      and st.get("wheel_multiplier") == 1.5)
 st.set("theme_mode", "light")
+
+for value in (None, "无效", float("inf"), float("nan")):
+    st.set("reading_size", value)
+    invalid = SettingsDialog(None, st, "light", "created")
+    check(f"非法字号 {value} 恢复默认", invalid.spin_font_size.value() == theme.set_reading_size(value) == 16)
+    invalid.reject()
+st.set("reading_size", 16)
 
 w = MainWindow(lib)
 w.settings.set("sort_mode", "updated")
@@ -114,6 +135,9 @@ if other_fonts:
     def select_font():
         dialog = app.activeModalWidget()
         dialog.cmb_font.setCurrentIndex(dialog.cmb_font.findData(font))
+        dialog.spin_font_size.setValue(18)
+        dialog.chk_animations.setChecked(False)
+        dialog.cmb_wheel.setCurrentIndex(dialog.cmb_wheel.findData(0.5))
         dialog.accept()
 
     QTimer.singleShot(0, select_font)
@@ -121,7 +145,11 @@ if other_fonts:
     check("切换正文字体立即生效", C["font_text"] == font and w.settings.get("font_family") == font)
     w.set_theme("dark")
     check("切换主题保留正文字体", C["font_text"] == font and w.editor.edit.font().family() == font)
-    check("编辑和预览字号一致", w.editor.edit.font().pixelSize() == w.editor.preview.font().pixelSize() == READING_SIZE)
+    check("编辑和预览字号立即一致", w.editor.edit.font().pixelSize() == w.editor.preview.font().pixelSize() == theme.READING_SIZE == 18)
+    check("动画和滚轮选项立即生效", not motion.enabled() and motion._wheel_multiplier == 0.5)
+
+motion.configure()
+theme.set_reading_size(16)
 
 print(f"\ntotal: {ok} / {ok + fail}")
 sys.exit(0 if fail == 0 else 1)

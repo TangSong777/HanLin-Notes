@@ -1,10 +1,10 @@
-"""系统托盘：点图标打开窗口，右键菜单退出。"""
+"""寒淋笔记的通知区图标与菜单。"""
 from __future__ import annotations
 
-import subprocess
 import sys
 
 from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QAction, QApplication, QSystemTrayIcon
 
 from .title_bar import app_icon
@@ -12,7 +12,7 @@ from .tray_menu import TrayMenu
 
 
 class TrayIcon(QSystemTrayIcon):
-    """托盘图标：左键/双击唤出主窗口，右键菜单退出。"""
+    """托盘图标：左键唤出主窗口，右键展开菜单。"""
 
     def __init__(self, window, parent=None):
         super().__init__(app_icon(), parent)
@@ -21,6 +21,7 @@ class TrayIcon(QSystemTrayIcon):
 
         menu = TrayMenu()
         act_new = QAction("新建笔记", menu)
+        act_new.setData("plus")
         act_new.triggered.connect(self.new_note)
         menu.addAction(act_new)
 
@@ -29,15 +30,14 @@ class TrayIcon(QSystemTrayIcon):
         menu.addAction(act_show)
 
         act_settings = QAction("设置…", menu)
+        act_settings.setData("settings")
         act_settings.triggered.connect(self.open_settings)
         menu.addAction(act_settings)
 
-        act_data = QAction("打开数据文件夹", menu)
-        act_data.triggered.connect(self.open_data_dir)
-        menu.addAction(act_data)
         menu.addSeparator()
 
         act_quit = QAction("退出 HanLin-Notes", menu)
+        act_quit.setData("exit")
         act_quit.triggered.connect(self.quit_app)
         menu.addAction(act_quit)
 
@@ -45,14 +45,11 @@ class TrayIcon(QSystemTrayIcon):
             visible = self.window.isVisible() and not self.window.isMinimized()
             act_show.setText("隐藏窗口" if visible else "显示窗口")
             act_show.setData("eye-off" if visible else "eye")
-            act_new.setData("plus")
-            act_settings.setData("settings")
-            act_data.setData("file")
-            act_quit.setData("exit")
 
         menu.aboutToShow.connect(refresh_menu)
 
-        self.setContextMenu(menu)
+        if sys.platform != "win32":
+            self.setContextMenu(menu)
         self._menu = menu  # 防止被回收
         self.activated.connect(self._on_activated)
 
@@ -60,6 +57,12 @@ class TrayIcon(QSystemTrayIcon):
     def _on_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             self.show_window()
+        elif reason == QSystemTrayIcon.Context and sys.platform == "win32":
+            anchor = QCursor.pos()
+            icon = self.geometry()
+            if not icon.isEmpty() and not icon.contains(anchor):
+                anchor = icon.center()
+            self._menu.popup_at(anchor)
 
     def show_window(self):
         w = self.window
@@ -84,16 +87,6 @@ class TrayIcon(QSystemTrayIcon):
         w = self.window
         if w is not None and hasattr(w, "new_note"):
             w.new_note()
-
-    def open_data_dir(self):
-        w = self.window
-        if w is None:
-            return
-        path = str(w.lib.root)
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", path])
-        else:  # pragma: no cover
-            subprocess.Popen(["xdg-open", path])
 
     def open_settings(self):
         self.show_window()

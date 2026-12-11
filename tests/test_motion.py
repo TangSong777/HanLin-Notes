@@ -22,6 +22,16 @@ def check(name, cond):
 # ---- 1. 基础 ----
 check("时长从小到大", motion.FAST < motion.BASE < motion.SLOW)
 check("enabled 返回布尔", isinstance(motion.enabled(), bool))
+motion.configure(animations=False, wheel_multiplier=0.5)
+check("应用动画开关优先生效", not motion.enabled() and motion.duration(200) == 0)
+for value in (None, "无效", float("inf"), float("-inf"), float("nan")):
+    motion.configure(wheel_multiplier=value)
+    check(f"非法滚轮倍率 {value} 恢复默认", motion._wheel_multiplier == 1.0)
+motion.configure(wheel_multiplier=5)
+check("滚轮倍率上界", motion._wheel_multiplier == 2.0)
+motion.configure(wheel_multiplier=-1)
+check("滚轮倍率下界", motion._wheel_multiplier == 0.25)
+motion.configure()
 
 if sys.platform == "win32":
     import ctypes
@@ -119,8 +129,13 @@ try:
     check("像素滚动走原生路径", not wheel_input(-120, -15) and wheel.target is None)
     motion.enabled = lambda: False
     check("关闭动画时使用原生滚轮", not wheel_input(-120) and wheel.target is None)
+    bar.setValue(300)
+    motion.configure(wheel_multiplier=0.5)
+    check("关闭动画时仍遵从滚轮速度", wheel_input(-120)
+          and bar.value() == 300 + round(20 * QApplication.wheelScrollLines() * 0.5) and wheel.target is None)
 finally:
     motion.enabled = original
+    motion.configure()
     area.close()
 
 print(f"\n{ok}/{total} PASS")

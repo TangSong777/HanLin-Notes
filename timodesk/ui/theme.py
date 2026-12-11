@@ -5,7 +5,7 @@ import sys
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QComboBox, QProxyStyle, QStyle, QStyleOptionComboBox
+from PyQt5.QtWidgets import QComboBox, QProxyStyle, QSpinBox, QStyle, QStyleOptionComboBox, QStyleOptionSpinBox
 
 LIGHT = {
     "canvas": "#f4efea",
@@ -84,6 +84,19 @@ DARK = {
 C = dict(LIGHT)
 _mode = "light"
 READING_SIZE = 16
+
+
+def set_reading_size(pixels) -> int:
+    global READING_SIZE
+    try:
+        READING_SIZE = max(12, min(28, int(pixels)))
+    except (TypeError, ValueError, OverflowError):
+        READING_SIZE = 16
+    return READING_SIZE
+
+
+def reading_size() -> int:
+    return READING_SIZE
 
 
 def set_mode(mode: str) -> str:
@@ -168,6 +181,25 @@ class ChoiceBox(QComboBox):
         option.rect = arrow
         painter = QPainter(self)
         _HanLinStyle._draw_arrow(option, painter, upward=False)
+
+
+class SettingsSpinBox(QSpinBox):
+    def __init__(self):
+        super().__init__(objectName="SeriesSettingsSpin")
+
+    def paintEvent(self, event):  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        option = QStyleOptionSpinBox()
+        self.initStyleOption(option)
+        for part, step in ((QStyle.SC_SpinBoxUp, QSpinBox.StepUpEnabled),
+                           (QStyle.SC_SpinBoxDown, QSpinBox.StepDownEnabled)):
+            arrow = QStyleOptionSpinBox(option)
+            arrow.rect = self.style().subControlRect(QStyle.CC_SpinBox, option, part, self)
+            if not option.stepEnabled & step:
+                arrow.state &= ~QStyle.State_Enabled
+            if not arrow.rect.isEmpty():
+                _HanLinStyle._draw_arrow(arrow, painter, upward=part == QStyle.SC_SpinBoxUp)
 
 
 def apply_theme(app, mode: str) -> None:
@@ -305,7 +337,7 @@ QLabel#DialogTitle {{ color: {C['ink']}; font-size: {int(15 * s)}px; }}
     background: qlineargradient(x1: 0, y1:0, x2:0.18, y2:1,
         stop:0 {C['header']}, stop:0.33 {C['card']}, stop:1 {C['card']});
     border-bottom: 1px solid {C['line']};
-    border-top-left-radius: 10px; border-top-right-radius: 10px;
+    border-top-left-radius: 9px; border-top-right-radius: 9px;
 }}
 #SeriesSettingsTitleBar QLabel#DialogTitle {{ font-size: {int(18 * s)}px; }}
 QLabel#WelcomeTitle {{ font-size: {int(30 * s)}px; }}
@@ -546,21 +578,40 @@ QToolTip {{
 /* ---------- 对话框 ---------- */
 QDialog {{ background: {C['canvas']}; }}
 #DialogBody {{ background: {C['card']}; }}
-QTabWidget#SeriesSettingsTabs::pane {{ border: none; border-top: 1px solid {C['line']}; }}
+QDialog#SeriesSettingsWindow, #SeriesSettingsWindow > #DialogBody {{ background: transparent; }}
+#SeriesSettingsContent, #SeriesSettingsScroll, #SeriesSettingsPage {{ background: {C['canvas']}; }}
+QFrame#SeriesSettingsCard {{ background: {C['card']}; border: 1px solid {C['card_border']}; border-radius: 8px; }}
+QFrame#SeriesSettingsFooter {{
+    background: {C['card']}; border-top: 1px solid {C['line']};
+    border-bottom-left-radius: 9px; border-bottom-right-radius: 9px;
+}}
+QTabWidget#SeriesSettingsTabs::pane {{ border: none; border-top: 1px solid {C['card_border']}; }}
 QTabWidget#SeriesSettingsTabs QTabBar::tab {{
     background: transparent; border: 1px solid transparent; border-radius: 7px;
     min-height: 30px; min-width: 48px; margin: 0 4px 5px 0; padding: 0 12px;
     color: {C['ink']};
+}}
+QTabWidget#SeriesSettingsTabs[compact="true"] QTabBar::tab {{
+    min-width: 44px; margin-right: 3px; padding: 0 5px;
 }}
 QTabWidget#SeriesSettingsTabs QTabBar::tab:hover {{ background: {C['hover_bg']}; }}
 QTabWidget#SeriesSettingsTabs QTabBar::tab:selected {{
     background: {C['checked_bg']}; color: {C['accent_text']};
 }}
 QTabWidget#SeriesSettingsTabs QTabBar::tab:selected:focus {{ border-color: {C['accent_text']}; }}
-#SeriesSettingsScroll, #SeriesSettingsPage {{ background: {C['card']}; }}
-#SeriesSettingsPage QLabel#FieldLabel {{ font-size: {int(14 * s)}px; }}
-#SeriesSettingsPage QLabel#FieldHeading {{ font-size: {int(16 * s)}px; }}
-QLabel#SeriesSettingsError {{ color: {C['accent_text']}; }}
+#SeriesSettingsWindow QLabel#SettingName {{ font-size: {int(13 * s)}px; }}
+#SeriesSettingsWindow QLabel#FieldLabel {{ font-size: {int(13 * s)}px; }}
+#SeriesSettingsWindow QLabel#FieldHeading {{ font-size: {int(15 * s)}px; }}
+#SeriesSettingsWindow QCheckBox {{ min-height: 24px; border: 1px solid transparent; border-radius: 5px; }}
+#SeriesSettingsWindow QCheckBox:focus {{ border-color: {C['accent_text']}; }}
+QSpinBox#SeriesSettingsSpin::up-button, QSpinBox#SeriesSettingsSpin::down-button {{
+    subcontrol-origin: border; width: 27px; height: 16px; border: none;
+    border-left: 1px solid {C['line']}; background: {C['card']};
+}}
+QSpinBox#SeriesSettingsSpin::up-button {{ subcontrol-position: top right; border-top-right-radius: 5px; }}
+QSpinBox#SeriesSettingsSpin::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 5px; }}
+QSpinBox#SeriesSettingsSpin::up-button:hover, QSpinBox#SeriesSettingsSpin::down-button:hover {{ background: {C['hover_bg']}; }}
+QLabel#SeriesSettingsError {{ color: {C['danger']}; }}
 QLineEdit#PathBox {{ padding: 9px 11px; }}
 QLabel#ImportSummary {{ font-size: {int(15 * s)}px; font-weight: 600; }}
 QLabel#LibraryStats {{

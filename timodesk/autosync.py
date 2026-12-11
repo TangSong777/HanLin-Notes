@@ -44,9 +44,11 @@ def status_text(result) -> str:
     if state == "merged":
         detail = (result or {}).get("merged") or "两边的改动已并到一起"
         conflicts = (result or {}).get("conflicts") or 0
-        text = f"已合并：{detail}。"
+        text = f"已合并到本机。{detail}。" if result.get("pending_upload") else f"已合并：{detail}。"
         if conflicts:
             text += f"其中 {conflicts} 条两边都改过，各留了一份副本。"
+        if result.get("pending_upload"):
+            text += "云端上传待重试。"
         return text
     labels = {
         "pushed": "已同步到云端。",
@@ -65,6 +67,7 @@ class _SyncThread(QThread):
     finished_ok = pyqtSignal(object)
     finished_error = pyqtSignal(object)
     ready_to_apply = pyqtSignal(object)
+    local_merged = pyqtSignal()
 
     def __init__(self, fn, parent=None):
         super().__init__(parent)
@@ -188,10 +191,11 @@ class AutoSync(QObject):
 
         def work():
             client = SyncClient(config, data_dir=root)
-            return client.sync_once(before_apply=before_apply)
+            return client.sync_once(before_apply=before_apply, after_merge=thread.local_merged.emit)
 
         thread = _SyncThread(work, self)
         thread.ready_to_apply.connect(self._prepare_restore, Qt.BlockingQueuedConnection)
+        thread.local_merged.connect(self._finish_local_merge, Qt.BlockingQueuedConnection)
         thread.finished_ok.connect(self._done)
         thread.finished_error.connect(self._failed)
         thread.finished.connect(thread.deleteLater)
@@ -207,6 +211,9 @@ class AutoSync(QObject):
         window.setEnabled(False)
         self._restore_guard = True
         decision["allow"] = True
+
+    def _finish_local_merge(self):
+        self._release_restore(reload_library=True)
 
     def _release_restore(self, reload_library=False):
         if self._restore_guard:
@@ -232,6 +239,12 @@ class AutoSync(QObject):
         self._release_restore()
         self._thread = None
         self._failures += 1
+        if getattr(exc, "code", None) == "encryption_key_unavailable":
+            message = "云同步暂停。请在云同步设置中恢复同步密钥。"
+            if self.last_status != message:
+                self._toast_once(message)
+            self.last_status = message
+            return
         self.last_status = "同步稍后重试，本地内容已保留。"
         _trace(f"failed: {type(exc).__name__}")
         log.warning("auto-sync failed (%s)", type(exc).__name__)

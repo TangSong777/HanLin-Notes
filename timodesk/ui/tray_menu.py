@@ -5,7 +5,7 @@ import ctypes
 import sys
 from ctypes import wintypes
 
-from PyQt5.QtCore import QByteArray, QEasingCurve, QLineF, QPropertyAnimation, QRectF, Qt, QTimer
+from PyQt5.QtCore import QByteArray, QEasingCurve, QLineF, QPoint, QPropertyAnimation, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QApplication, QMenu
@@ -39,7 +39,6 @@ _PATHS = {
     "settings": "M 1,3.5 H 4 M 7,3.5 H 13 M 4,2 H 7 V 5 H 4 Z M 1,10.5 H 7 M 10,10.5 H 13 M 7,9 H 10 V 12 H 7 Z",
     "eye": "M 1.3,7 C 4.2,2.2 9.8,2.2 12.7,7 C 9.8,11.8 4.2,11.8 1.3,7 Z M 8.5,7 A 1.5,1.5 0 0 1 5.5,7 A 1.5,1.5 0 0 1 8.5,7 Z",
     "eye-off": "M 1.3,7 C 2,5.8 3,4.8 4.1,4.3 M 6.2,3.5 C 8.8,3.2 11.1,4.5 12.7,7 C 12,8.2 11,9.2 9.9,9.7 M 7.8,10.5 C 5.2,10.8 2.9,9.5 1.3,7 M 2,2 L 12,12",
-    "file": "M 3,1.4 H 8.2 L 11,4.2 V 12.6 H 3 Z M 8.2,1.4 V 4.2 H 11 M 5.2,7 H 8.8 M 5.2,9.5 H 8.8",
     "exit": "M 6,2 H 2.5 V 12 H 6 M 5,7 H 12 M 9.5,4.5 L 12,7 L 9.5,9.5",
 }
 
@@ -69,9 +68,7 @@ class TrayMenu(QMenu):
         self.setObjectName("HanLinTrayMenu")
         self.setFont(QFont("Microsoft YaHei UI", 9))
         self.setCursor(Qt.ArrowCursor)
-        # Qt anchors a right-to-left tray popup on the cursor's left.
-        # The custom painter still places the icons and labels from the left.
-        self.setLayoutDirection(Qt.RightToLeft)
+        self.setLayoutDirection(Qt.LeftToRight if sys.platform == "win32" else Qt.RightToLeft)
         # Windows requires a frameless popup for per-pixel alpha.
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -93,6 +90,17 @@ class TrayMenu(QMenu):
         self._mouse_hook = None
         self._popup_hwnd = None
         self._mouse_callback = _MouseHook(self._outside_press) if sys.platform == "win32" else None
+
+    def popup_at(self, anchor):
+        screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        if screen is None:
+            self.popup(anchor)
+            return
+        area = screen.availableGeometry()
+        size = self.sizeHint()
+        x = max(area.left(), min(anchor.x(), area.right() + 1) - size.width())
+        y = max(area.top(), min(anchor.y(), area.bottom() + 1) - size.height())
+        self.popup(QPoint(x, y))
 
     def showEvent(self, event):  # noqa: N802
         self.high_contrast = _high_contrast()

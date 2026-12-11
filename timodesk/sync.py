@@ -1,4 +1,4 @@
-"""寒淋笔记云同步客户端（纯标准库 + ctypes）。
+"""寒淋笔记云同步客户端。
 
 模块定位
 ========
@@ -16,8 +16,7 @@ SyncConfig
     %LOCALAPPDATA%\\HanLin-Notes\\sync-credential.bin。
 CredentialStore
     凭据文件读写。Windows 上用 DPAPI（crypt32.CryptProtectData）加密，并把文件/
-    目录 ACL 收紧到当前用户；DPAPI 不可用时退化为「仅本机文件权限」并在 warning
-    里明确报出（此时文件是未加密的 JSON，仅供开发/无 DPAPI 环境使用）。
+    目录 ACL 收紧到当前用户。Windows 上 DPAPI 不可用时禁止写入凭据。
 build_snapshot(data_dir, library=None) -> Snapshot
     在临时目录构造一致性快照：先让 Library.save() 落盘内存状态，再复制可同步的
     四个路径；每个文件复制前后各校验一次 (size, mtime_ns, sha256)，发现写者正在
@@ -52,7 +51,7 @@ class SyncClient
 * push() 在发出任何网络请求之前扫描快照内容，发现疑似账号明文密码即抛
   UnsafeLibraryError 并中止（服务端不会收到任何 blob/commit）。
 * 凭据文件不含明文 token（Windows DPAPI 加密）；异常消息、日志不含 token。
-* 服务端可读取全部同步内容（不做端到端加密），文档见 notes-sync-impl.md。
+* 启用端到端加密后，服务器保存密文，以及用于版本管理和去重的清单元数据。
 """
 
 from __future__ import annotations
@@ -84,9 +83,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from PyQt5.QtCore import QLockFile
+
 from .store import Library
 
-from .crypto import BlobCipher, CryptoError, derive_key, looks_encrypted
+from .crypto import MAGIC, NONCE_BYTES, TAG_BYTES, BlobCipher, CryptoError, derive_key, looks_encrypted
 
 LOGGER = logging.getLogger("timodesk.sync")
 
@@ -378,6 +379,7 @@ class PullResult:
     merged: str = ""
     conflicts: int = 0
     copies: list[str] = field(default_factory=list)
+    pending_upload: bool = False
 
     def __repr__(self) -> str:
         return (
@@ -636,13 +638,13 @@ def _stat_signature(path: Path) -> tuple[int, int]:
     return int(info.st_size), int(info.st_mtime_ns)
 
 
-def build_snapshot(target: Any, library: Any = None) -> Snapshot:
+def build_snapshot(target: Any, library: Any = None, *, stage: Path | None = None) -> Snapshot:
     """在临时目录构造一致快照，返回 Snapshot。
 
     target 可以是 Library 实例（有 save/root 属性）或 Data 目录路径。传入
     Library 时会先 save() 把内存状态落盘。复制前记录源文件 (size, mtime_ns,
     sha256)，复制后再次校验（并核对副本 sha256），任何变化都抛
-    SnapshotUnstable，绝不让调用方上传撕裂快照。
+    SnapshotUnstable，绝不让调用方上传撕裂快照。调用方可提供自己创建的空暂存目录。
     """
     if library is None:
         if hasattr(target, "save") and hasattr(target, "root"):
@@ -660,7 +662,8 @@ def build_snapshot(target: Any, library: Any = None) -> Snapshot:
     library = None
     if not root.exists():
         raise SyncError(f"数据目录不存在：{root}", code="data_dir_missing")
-    stage = Path(tempfile.mkdtemp(prefix="hanlin-sync-snap-"))
+    if stage is None:
+        stage = Path(tempfile.mkdtemp(prefix="hanlin-sync-snap-"))
     entries: list[SnapshotEntry] = []
     signatures = {}
     try:
@@ -965,7 +968,7 @@ def _run_icacls(args: list[str]) -> bool:
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
-            args, capture_output=True, text=True, timeout=15,
+            args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
             creationflags=creationflags,
         )
     except (OSError, subprocess.SubprocessError):
@@ -996,9 +999,8 @@ def _harden_path(path: Path, is_dir: bool) -> bool:
 class CredentialStore:
     """同步凭据文件（token / deviceId / 基线 commit）的读写。
 
-    文件格式：8 字节魔数 + 载荷。Windows 上载荷是 DPAPI 密文（HLNSYNC1D）；
-    DPAPI 不可用时退化为明文 JSON（HLNSYNC1P），仅靠文件系统权限保护，并在
-    warnings 里明确报出。文件默认位于
+    文件格式：魔数 + 载荷。Windows 使用 DPAPI 密文（HLNSYNC1D）。非 Windows
+    环境使用仅当前用户可读的 JSON（HLNSYNC1P）。文件默认位于
     %LOCALAPPDATA%\\HanLin-Notes\\sync-credential.bin，目录与文件权限尽力
     收紧到仅当前用户。
     """
@@ -1010,7 +1012,7 @@ class CredentialStore:
         self._dpapi = _DPAPI()
         self._fallback_warned = False
         self._permission_warned = False
-        if not self._dpapi.available:
+        if not self._dpapi.available and os.name != "nt":
             self.warnings.append(
                 "DPAPI 不可用（"
                 + (self._dpapi.error or "未知原因")
@@ -1059,6 +1061,7 @@ class CredentialStore:
         return data if isinstance(data, dict) else {}
 
     def save(self, data: dict[str, Any]) -> None:
+        self.require_protected_write()
         payload = json.dumps(
             data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
@@ -1103,6 +1106,11 @@ class CredentialStore:
         if not _harden_path(self.path, False) and not self._permission_warned:
             self._permission_warned = True
             self.warnings.append(f"无法收紧凭据文件权限：{self.path}")
+
+    def require_protected_write(self) -> None:
+        if os.name == "nt" and not self._dpapi.available:
+            raise SyncError("Windows 无法加密同步凭据，请检查当前用户的 DPAPI 状态后重试。",
+                            code="credential_protection_unavailable")
 
     def clear(self) -> None:
         try:
@@ -1558,6 +1566,7 @@ class SyncClient:
         self._http = _HttpClient(config)
         self._key = normalize_server_url(config.server_url)
         self._store: dict[str, Any] = self.credentials.load()
+        self.encryption_key_unavailable = False
         if self.cipher is None:
             # 凭据里记着密钥就自动启用加密（自动同步线程无需再问口令）。
             self.cipher = self._cipher_from_credential()
@@ -1608,8 +1617,9 @@ class SyncClient:
         entry.update(dict(changes))
         entry.setdefault("app", APP_NAME)
         entry["serverUrl"] = self._key
-        self._store[self._key] = entry
-        self.credentials.save(self._store)
+        updated = {**self._store, self._key: entry}
+        self.credentials.save(updated)
+        self._store = updated
 
     # -- 端到端加密 -------------------------------------------------------
 
@@ -1618,21 +1628,43 @@ class SyncClient:
         return self.cipher is not None
 
     def _cipher_from_credential(self) -> BlobCipher | None:
-        if self.credential.get("encOff"):
+        credential = self.credential
+        if credential.get("encOff") is True or ("encKey" not in credential and "encOff" not in credential):
             return None
-        value = self.credential.get("encKey")
-        if not isinstance(value, str) or not value:
-            return None
+        value = credential.get("encKey")
         try:
+            if not isinstance(value, str) or not value:
+                raise CryptoError("缺少同步密钥")
             key = base64.b64decode(value.encode("ascii"), validate=True)
-        except (ValueError, binascii.Error):
-            LOGGER.warning("凭据里的加密密钥无法解析，按未加密处理")
-            return None
-        try:
             return BlobCipher(key)
-        except CryptoError as exc:
-            LOGGER.warning("凭据里的加密密钥不可用：%s", exc)
+        except (ValueError, binascii.Error, CryptoError):
+            self.encryption_key_unavailable = True
             return None
+
+    def _require_sync_key(self) -> None:
+        if self.encryption_key_unavailable:
+            raise SyncError("同步密钥不可用，已暂停同步。请在云同步中重新输入原来的同步密码。",
+                            code="encryption_key_unavailable")
+
+    def _verify_recovered_key(self, cipher: BlobCipher) -> None:
+        token = self._require_token()
+        head = self._remote_head(token)
+        if not head and not self.base_commit:
+            return
+        commit_id = (head or {}).get("id") or self.base_commit
+        commit = self._fetch_commit(commit_id, token)
+        index = [item for item in commit["files"] if isinstance(item, dict) and item.get("path") == SYNC_FILE]
+        overhead = len(MAGIC) + NONCE_BYTES + TAG_BYTES
+        size = index[0].get("size") if len(index) == 1 else None
+        if type(size) is not int or not overhead <= size <= DEFAULT_MAX_JSON_BYTES + overhead:
+            raise InvalidCommitError("云端缺少可验证的加密笔记索引。")
+        with tempfile.TemporaryDirectory(prefix="hanlin-sync-key-") as directory:
+            self._download_commit(Path(directory), index, token)
+            try:
+                cipher.decrypt(SYNC_FILE, (Path(directory) / SYNC_FILE).read_bytes())
+            except CryptoError as exc:
+                raise SyncError("原同步密码无法解开云端索引。现有同步设置已保留。",
+                                code="encryption_password_mismatch") from exc
 
     def enable_encryption(self, password: str) -> None:
         """给本设备启用端到端加密。
@@ -1645,6 +1677,13 @@ class SyncClient:
         if not self.paired:
             raise SyncError("请先配对，再启用端到端加密", code="not_paired")
         key = derive_key(password)
+        if self.encryption_key_unavailable:
+            cipher = BlobCipher(key)
+            self._verify_recovered_key(cipher)
+            self._update_credential({"encKey": base64.b64encode(key).decode("ascii"), "encOff": False})
+            self.cipher = cipher
+            self.encryption_key_unavailable = False
+            return
         saved = self.credential.get("encKey")
         if isinstance(saved, str) and saved:
             try:
@@ -1697,6 +1736,7 @@ class SyncClient:
 
     def pair(self, code: str) -> dict[str, Any]:
         """验证一次性凭据并保存设备令牌。用过的凭据不能自动重试。"""
+        self.credentials.require_protected_write()
         code_text = str(code or "").strip()
         if re.fullmatch(r"[0-9]{6}", code_text):
             endpoint = urllib.parse.urlsplit(self.config.server_url)
@@ -1734,8 +1774,15 @@ class SyncClient:
             "lastSyncAt": None,
             "serverUrl": self._key,
         }
-        self._store[self._key] = entry
-        self.credentials.save(self._store)
+        # A replacement device token for the same server still belongs to this library.
+        # Keep its encryption mode, key and comparison base across re-pairing.
+        previous = self.credential
+        for key in ("encKey", "encOff", "encPlainPushed", "baseCommit", "lastSyncAt"):
+            if key in previous:
+                entry[key] = previous[key]
+        updated = {**self._store, self._key: entry}
+        self.credentials.save(updated)
+        self._store = updated
         LOGGER.info("配对成功：deviceId=%s", entry["deviceId"] or "(未知)")
         return dict(entry)
 
@@ -1760,10 +1807,12 @@ class SyncClient:
         """最近提交列表（服务端顺序：最新在前）。"""
         return self._recent_commits(self._require_token(), limit)
 
-    def sync_once(self, *, before_apply=None) -> dict[str, Any]:
+    def sync_once(self, *, before_apply=None, after_merge=None) -> dict[str, Any]:
         """Choose the safe direction automatically and never publish an unchanged snapshot."""
         if not self.paired:
             return {"state": "unpaired"}
+        self._require_sync_key()
+        self._guard_data_vault()
         local = self._local_manifest()
         remote = self.latest_remote()
         if local is None:
@@ -1815,13 +1864,14 @@ class SyncClient:
                     "deduplicated": result.deduplicated}
         if state == "diverged" and remote:
             # 两边都有改动：不再各自保留、等用户手动处理，而是逐条合并后推回云端。
-            result = self.merge_remote(before_apply=before_apply, expected_local=local)
+            result = self.merge_remote(before_apply=before_apply, after_merge=after_merge, expected_local=local)
             return {
                 "state": "merged",
                 "commit": result.commit_id,
                 "merged": result.merged,
                 "conflicts": result.conflicts,
                 "copies": result.copies,
+                "pending_upload": result.pending_upload,
             }
         return {"state": state}
 
@@ -1854,6 +1904,7 @@ class SyncClient:
         unknown   无法判定（历史过深、远端提交不可读等）
         """
         self._guard_data_vault()
+        self._require_sync_key()
         token = self._require_token()
         remote = self._remote_head(token)
         base = self.base_commit
@@ -1923,7 +1974,8 @@ class SyncClient:
         if status == 404:
             raise InvalidCommitError(f"服务端没有提交 {commit_id}")
         data = _parse_json_response(payload, "提交详情响应")
-        if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        if (not isinstance(data, dict) or data.get("id") != commit_id or data.get("app") != APP_NAME
+                or not isinstance(data.get("files"), list)):
             raise InvalidCommitError(f"提交 {commit_id} 的详情不完整")
         return data
 
@@ -1987,6 +2039,7 @@ class SyncClient:
         - op_id 由调用方指定时可实现幂等重放：同一 opId 且负载相同，服务端返回
           replay=true 的原提交。
         """
+        self._require_sync_key()
         self._guard_data_vault()
         token = self._require_token()
         lock = self._acquire_sync_lock()
@@ -2126,7 +2179,7 @@ class SyncClient:
             finally:
                 snapshot.cleanup()
         finally:
-            self._release_sync_lock(lock)
+            lock.unlock()
 
     def _snapshot_with_retry(self, attempts: int = 4) -> Snapshot:
         last: SnapshotUnstable | None = None
@@ -2293,17 +2346,22 @@ class SyncClient:
             self.cipher.decrypt_tree(base_dir, [str(item.get("path")) for item in wanted])
         return base_dir
 
-    def merge_remote(self, *, before_apply=None, expected_local=None) -> PullResult:
+    def merge_remote(self, *, before_apply=None, after_merge=None, expected_local=None) -> PullResult:
         """本地与云端都有改动时：下载云端 → 按笔记三方合并进本地 → 把结果推上去。
 
-        与 :meth:`pull` 的区别是**不整库替换**：本地没上传的改动不会被挪进
-        ``.sync-backup-*``，只有真正两边都改过的笔记才另存一份冲突副本。
+        先在与本地库同卷的暂存副本合并，两端冲突的笔记各留一份。
+        完整校验后才备份、切换目录，沿用拉取时的中断恢复流程。
+        ``after_merge`` 在本地合并已写盘并释放锁后通知调用方，早于合并结果上传。
         """
         from .merge import merge_into
 
+        self._require_sync_key()
+        self._guard_data_vault()
         token = self._require_token()
         lock = self._acquire_sync_lock()
         report = None
+        applied = False
+        backup = None
         target_id = ""
         parent_value = None
         device = ""
@@ -2334,22 +2392,37 @@ class SyncClient:
                     stage, library, {item["path"]: item["sha256"] for item in files}
                 )
                 base_dir = self._base_snapshot(stage, token)
-                if before_apply is not None:
-                    before_apply()
-                self._ensure_not_busy(False)
-                if expected_local is not None and self._local_manifest() != expected_local:
-                    raise SnapshotUnstable("下载期间本地笔记有改动，已保留本地和云端两份。")
-                local = Library(self.data_dir).load()
-                report = merge_into(local, stage, base_dir)
-                LOGGER.info("合并云端提交 %s：%s", target_id, report.summary())
-                self._refresh_library()
-                self._update_credential(
-                    {"baseCommit": target_id, "lastSyncAt": _utc_now_iso()}
-                )
+                merged_stage = self._stage_dir()
+                try:
+                    with build_snapshot(self.data_dir, stage=merged_stage) as snapshot:
+                        original = {item.path: (item.sha256, item.size) for item in snapshot.entries}
+                        if expected_local is not None:
+                            synced = original if self.cipher is None else collect_local_manifest(merged_stage, self.cipher)
+                            if synced != expected_local:
+                                raise SnapshotUnstable("下载期间本地笔记有改动，请重新同步。")
+                        local = Library(merged_stage).load()
+                        report = merge_into(local, stage, base_dir)
+                        self._validate_staged_library(merged_stage, [
+                            {"path": rel} for rel, _ in _iter_sync_files(merged_stage)
+                        ])
+                        if before_apply is not None:
+                            before_apply()
+                        self._ensure_not_busy(False)
+                        if collect_local_manifest(self.data_dir) != original:
+                            raise SnapshotUnstable("合并期间本地笔记有改动，请重新同步。")
+                        backup = self._backup_current()
+                        self._swap_in(merged_stage, backup, target_id)
+                        applied = True
+                        self._refresh_library()
+                        LOGGER.info("合并云端提交 %s：%s", target_id, report.summary())
+                finally:
+                    shutil.rmtree(str(merged_stage), ignore_errors=True)
             finally:
                 shutil.rmtree(str(stage), ignore_errors=True)
         finally:
-            self._release_sync_lock(lock)
+            lock.unlock()
+            if applied and after_merge is not None:
+                after_merge()
 
         # 合并结果推回云端（同一台设备同一台机器，报错就让下一轮自动同步接手）
         pushed: PullResult | None = None
@@ -2364,11 +2437,12 @@ class SyncClient:
             file_count=file_count,
             bytes=total,
             changed=True,
-            backup_dir=None,
+            backup_dir=backup,
             downloaded=total,
             merged=report.summary() if report is not None else "",
             conflicts=report.conflicts if report is not None else 0,
             copies=list(report.copies) if report is not None else [],
+            pending_upload=pushed is None,
         )
 
     def pull(self, commit_id: str | None = None, *, maintenance: bool = False,
@@ -2380,6 +2454,7 @@ class SyncClient:
         若目标应用正在写（检测到锁文件）或 maintenance=True，则拒绝切换。
         下载/校验全部在暂存目录完成，任何一步失败都不会改动当前库。
         """
+        self._require_sync_key()
         self._guard_data_vault()
         token = self._require_token()
         lock = self._acquire_sync_lock()
@@ -2449,7 +2524,7 @@ class SyncClient:
             finally:
                 shutil.rmtree(str(stage), ignore_errors=True)
         finally:
-            self._release_sync_lock(lock)
+            lock.unlock()
 
     def restore_commit(self, commit_id: str) -> PullResult:
         """把本地库恢复为历史提交 commit_id 的内容（只下载，不自动上传）。"""
@@ -2814,7 +2889,7 @@ class SyncClient:
         try:
             self._recover_interrupted()
         finally:
-            self._release_sync_lock(lock)
+            lock.unlock()
 
     def _recover_interrupted(self) -> None:
         state = self._read_state()
@@ -2902,42 +2977,47 @@ class SyncClient:
     def _lock_path(self) -> Path:
         return self.data_dir.parent / f".sync-lock-{_slug_for(self.data_dir)}"
 
-    def _acquire_sync_lock(self) -> Path:
-        parent = self.data_dir.parent
-        parent.mkdir(parents=True, exist_ok=True)
+    def _acquire_sync_lock(self) -> QLockFile:
+        self.data_dir.parent.mkdir(parents=True, exist_ok=True)
         path = self._lock_path()
-        for attempt in range(2):
-            try:
-                handle = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError as exc:
-                if attempt == 0 and self._lock_is_stale(path):
-                    LOGGER.warning("同步锁已过期，接管：%s", path)
-                    self._release_sync_lock(path)
-                    continue
-                raise BusyError(
-                    f"另一个同步操作正在进行（锁文件 {path}）",
-                    code="locked",
-                ) from exc
-            try:
-                os.write(handle, str(os.getpid()).encode("ascii", "ignore"))
-            finally:
-                os.close(handle)
-            return path
-        raise BusyError(f"无法获取同步锁：{path}", code="locked")
-
-    def _release_sync_lock(self, path: Path | None = None) -> None:
-        target = path if path is not None else self._lock_path()
-        try:
-            os.unlink(str(target))
-        except OSError:
-            pass
+        lock = QLockFile(str(path))
+        lock.setStaleLockTime(0)  # Live owners never expire during a long transfer.
+        if self._legacy_lock_is_live(path) or not lock.tryLock(0):
+            raise BusyError(f"另一个同步操作正在进行或无法获取同步锁（{path}）", code="locked")
+        return lock
 
     @staticmethod
-    def _lock_is_stale(path: Path, max_age: float = 3600.0) -> bool:
+    def _legacy_lock_is_live(path: Path) -> bool:
+        """Older builds store a bare PID that Qt cannot identify as an active owner."""
         try:
-            return (time.time() - path.stat().st_mtime) > max_age
+            with path.open("rb") as handle:
+                raw = handle.read(32)
         except OSError:
             return False
+        if not (raw.isdigit() and 0 < int(raw) < 2**31):
+            return False
+        pid = int(raw)
+        if os.name == "nt":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.argtypes = (_wt.DWORD, _wt.BOOL, _wt.DWORD)
+            kernel.OpenProcess.restype = _wt.HANDLE
+            kernel.WaitForSingleObject.argtypes = (_wt.HANDLE, _wt.DWORD)
+            kernel.WaitForSingleObject.restype = _wt.DWORD
+            kernel.CloseHandle.argtypes = (_wt.HANDLE,)
+            process = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            if not process:
+                return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such process.
+            try:
+                return kernel.WaitForSingleObject(process, 0) != 0  # WAIT_OBJECT_0: exited.
+            finally:
+                kernel.CloseHandle(process)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        return True
 
 
 

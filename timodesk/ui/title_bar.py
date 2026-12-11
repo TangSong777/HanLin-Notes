@@ -7,6 +7,7 @@ Windows 原生标题栏由本模块替代：左侧品牌，右侧最小化 / 最
 from __future__ import annotations
 
 import sys
+from math import floor
 from pathlib import Path
 
 from PyQt5.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt
@@ -33,6 +34,7 @@ RESIZE_BORDER = 7  # 直边可缩放宽度（逻辑像素）
 RESIZE_CORNER = 22  # 靠近两边交界处时优先斜向缩放
 
 WINDOW_RADIUS = 11  # 窗口圆角
+WINDOW_BORDER = 2  # 描边向内绘制
 
 
 def _base_dir() -> Path:
@@ -232,26 +234,48 @@ class FramelessDialog(QDialog):
 
     RADIUS = 12
 
-    def __init__(self, parent=None, title: str = ""):
+    def __init__(self, parent=None, title: str = "", *, settings_frame: bool = False):
         super().__init__(parent)
+        self.settings_frame = settings_frame or getattr(parent, "settings_frame", False)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self._bar = DialogTitleBar(self, title)
         self.body = QWidget(objectName="DialogBody")
         self.body.setAttribute(Qt.WA_StyledBackground, True)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        inset = WINDOW_BORDER if self.settings_frame else 0
+        outer.setContentsMargins(inset, inset, inset, inset)
         outer.setSpacing(0)
         outer.addWidget(self._bar)
         outer.addWidget(self.body, 1)
+        if self.settings_frame:
+            self.setObjectName("SeriesSettingsWindow")
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+            self.setWindowIcon(app_icon())
+            self._bar.setObjectName("SeriesSettingsTitleBar")
+            self._bar.setFixedHeight(46)
+            self._bar.layout().setSpacing(8)
+            icon = QLabel()
+            icon.setFixedSize(26, 26)
+            icon.setPixmap(self.windowIcon().pixmap(self.windowHandle(), QSize(26, 26)))
+            self._bar.layout().insertWidget(0, icon)
+            self._bar.btn_close.setToolTip("关闭（Esc）")
+
+    def settings_work_area(self):
+        parent = self.parentWidget()
+        screen = parent.screen() if parent is not None else self.screen()
+        return screen.availableGeometry().adjusted(12, 12, -12, -12)
 
     def add_edge(self):
+        if self.settings_frame:
+            return
         self._edge = FrameEdge(self, self.RADIUS)
         self._edge.setGeometry(self.rect())
         self._edge.raise_()
 
     def resizeEvent(self, ev):  # noqa: N802
         super().resizeEvent(ev)
-        self.setMask(rounded_mask(self.width(), self.height(), self.RADIUS))
+        if not self.settings_frame:
+            self.setMask(rounded_mask(self.width(), self.height(), self.RADIUS))
         edge = getattr(self, "_edge", None)
         if edge is not None:
             edge.setGeometry(self.rect())
@@ -259,10 +283,32 @@ class FramelessDialog(QDialog):
 
     def showEvent(self, ev):  # noqa: N802
         super().showEvent(ev)
-        self.setMask(rounded_mask(self.width(), self.height(), self.RADIUS))
+        if self.settings_frame:
+            work = self.settings_work_area()
+            self.move(max(work.left(), min(self.x(), work.right() + 1 - self.width())),
+                      max(work.top(), min(self.y(), work.bottom() + 1 - self.height())))
+        else:
+            self.setMask(rounded_mask(self.width(), self.height(), self.RADIUS))
         if not getattr(self, "_entered", False):
             self._entered = True
             self._animate_in()
+
+    def paintEvent(self, ev):  # noqa: N802
+        if not self.settings_frame:
+            super().paintEvent(ev)
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        scale = self.devicePixelRatioF()
+        # The native surface rounds fractional backing pixels to the nearest pixel.
+        rect = QRectF(0, 0, floor(self.width() * scale + 0.5) / scale,
+                      floor(self.height() * scale + 0.5) / scale)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        painter.fillRect(rect, Qt.transparent)
+        painter.fillPath(rounded_outline(rect, WINDOW_RADIUS), QColor(C["window_border"]))
+        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        inner = rect.adjusted(WINDOW_BORDER, WINDOW_BORDER, -WINDOW_BORDER, -WINDOW_BORDER)
+        painter.fillPath(rounded_outline(inner, WINDOW_RADIUS - WINDOW_BORDER), QColor(C["card"]))
 
     def _animate_in(self):
         """弹出时淡淡出现并上浮 8px——对话框小，用 effect 一次没有压力。"""

@@ -504,7 +504,17 @@ class TestDivergedConflict(SyncTestBase):
         self.set_note_content(lib_b, lib_b.notes[note.id], "B 的版本")
         self.assertEqual(b.status(), "diverged")
 
-        outcome = b.sync_once()
+        local_merge_notifications = []
+
+        def after_merge():
+            merged = self.reload(b.data_dir)
+            self.assertEqual({merged.content(note_id) for note_id in merged.notes}, {"A 的版本", "B 的版本"})
+            self.assertFalse(b._lock_path().exists())
+            self.assertEqual(self.head_id(a), a.base_commit)
+            local_merge_notifications.append(True)
+
+        outcome = b.sync_once(after_merge=after_merge)
+        self.assertEqual(local_merge_notifications, [True])
         self.assertEqual(outcome["state"], "merged")
         self.assertEqual(outcome["conflicts"], 1)
         self.assertTrue(outcome["merged"])
@@ -696,6 +706,51 @@ class TestEncryptionMismatch(SyncTestBase):
         self.assertEqual(ctx.exception.code, "encryption_password_mismatch")
         a.enable_encryption("sync-pass-2026")  # 原密码可以接回去
         self.assertTrue(a.encryption_enabled)
+
+    def test_unusable_key_never_uploads_and_recovers_with_original_password(self):
+        a, lib = self.new_client("broken-key")
+        note = self.add_note(lib, "加密正文", "原内容")
+        a.enable_encryption("sync-pass-2026")
+        original = a.push().commit_id
+        self.set_note_content(lib, note, "尚未上传的正文")
+        blob_count = len(self.blob_files())
+        a._update_credential({"encKey": "corrupt-key"})
+        client = SyncClient(a.config, data_dir=a.data_dir)
+        self.assertTrue(client.encryption_key_unavailable)
+
+        with patch.object(client._http, "request", side_effect=AssertionError("network must stay closed")):
+            for operation in (client.sync_once, client.push, client.pull, client.merge_remote):
+                with self.subTest(operation=operation.__name__), self.assertRaises(SyncError) as ctx:
+                    operation()
+                self.assertEqual(ctx.exception.code, "encryption_key_unavailable")
+        with self.assertRaises(SyncError) as ctx:
+            client.enable_encryption("wrong-pass-2026")
+        self.assertEqual(ctx.exception.code, "encryption_password_mismatch")
+        self.assertEqual(self.head_id(a), original)
+        self.assertEqual(len(self.blob_files()), blob_count)
+        self.assertTrue(SyncClient(a.config, data_dir=a.data_dir).encryption_key_unavailable)
+
+        client.enable_encryption("sync-pass-2026")
+        self.assertTrue(client.encryption_enabled)
+        self.assertEqual(client.sync_once()["state"], "pushed")
+        b, _ = self.new_client("checked-key", with_library=False)
+        b.enable_encryption("sync-pass-2026")
+        b.pull()
+        self.assertEqual(self.reload(b.data_dir).content(note.id), "尚未上传的正文")
+
+    def test_replacing_device_token_preserves_encryption_and_baseline(self):
+        a, lib = self.new_client("renewed-device")
+        self.add_note(lib, "已加密", "原内容")
+        a.enable_encryption("sync-pass-2026")
+        baseline = a.push().commit_id
+        previous_device = a.device_id
+
+        self._pair_client(a, "renewed-device")
+        renewed = SyncClient(a.config, data_dir=a.data_dir)
+        self.assertNotEqual(renewed.device_id, previous_device)
+        self.assertTrue(renewed.encryption_enabled)
+        self.assertEqual(renewed.base_commit, baseline)
+        self.assertEqual(renewed.sync_once()["state"], "same")
 
     def test_17_cannot_reopen_after_plaintext_push(self):
         """关掉加密期间推过明文，就不许再切回加密（否则同一条链混两种形态）。"""
@@ -922,6 +977,49 @@ class TestCorruptBlobNoSwitch(SyncTestBase):
 
 
 class TestInterruptedRestoreRetry(SyncTestBase):
+    def test_failed_merge_keeps_live_files_and_retains_backup_on_interruption(self):
+        a, lib_a = self.new_client("transaction-a")
+        note = self.add_note(lib_a, "同步笔记", "共同内容")
+        a.push()
+        b, _ = self.new_client("transaction-b", with_library=False)
+        b.pull()
+        self.set_note_content(lib_a, note, "云端修改")
+        a.push()
+        lib_b = self.reload(b.data_dir)
+        self.set_note_content(lib_b, lib_b.notes[note.id], "本地修改")
+        original = self.manifest(b.data_dir)
+
+        def fail_during_merge(staged, *_):
+            self.assertNotEqual(staged.root, b.data_dir)
+            staged.set_content(note.id, "未完成的合并")
+            raise OSError("simulated merge write failure")
+
+        with patch("timodesk.merge.merge_into", side_effect=fail_during_merge):
+            with self.assertRaisesRegex(OSError, "simulated merge write failure"):
+                b.sync_once()
+        self.assertEqual(self.manifest(b.data_dir), original)
+        self.assertEqual(self.head_id(b), a.base_commit)
+
+        with patch.dict(syncmod._TEST_HOOKS, {"after_park": self._simulate_crash}):
+            with self.assertRaises(syncmod._SimulatedCrash):
+                b.sync_once()
+        self.assertTrue(self.state_path(b.data_dir).is_file())
+        self.assertEqual(len(self.backup_dirs(b.data_dir)), 1)
+        b.recover_local()
+        self.assertEqual(self.manifest(b.data_dir), original)
+        with patch.object(b, "push", side_effect=syncmod.NetworkError("simulated network interruption")):
+            outcome = b.sync_once()
+        self.assertEqual(outcome["state"], "merged")
+        self.assertTrue(outcome["pending_upload"])
+        self.assertEqual(self.head_id(b), a.base_commit)
+        result = self.reload(b.data_dir)
+        self.assertEqual({result.content(n) for n in result.notes}, {"本地修改", "云端修改"})
+        self.assertEqual(b.sync_once()["state"], "pushed")
+
+    @staticmethod
+    def _simulate_crash():
+        raise syncmod._SimulatedCrash()
+
     def test_10_interrupted_restore_retry(self):
         """切换过程中模拟崩溃：旧库被 park、状态文件残留；下次 pull 自动恢复并成功。"""
         a, lib_a = self.new_client("a10")

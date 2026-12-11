@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sys
+import math
 
 from PyQt5.QtCore import QEasingCurve, QEvent, QObject, QPropertyAnimation, QVariantAnimation, Qt
 from PyQt5.QtGui import QColor, QCursor
@@ -16,10 +17,24 @@ FAST = 130
 BASE = 190
 SLOW = 240
 REORDER = 160
+_animations_enabled = True
+_wheel_multiplier = 1.0
+
+
+def configure(*, animations=True, wheel_multiplier=1.0) -> None:
+    global _animations_enabled, _wheel_multiplier
+    _animations_enabled = bool(animations)
+    try:
+        value = float(wheel_multiplier)
+        _wheel_multiplier = max(0.25, min(2.0, value)) if math.isfinite(value) else 1.0
+    except (TypeError, ValueError, OverflowError):
+        _wheel_multiplier = 1.0
 
 
 def enabled() -> bool:
-    """系统是否允许播放动画。"""
+    """应用设置及系统是否允许播放动画。"""
+    if not _animations_enabled:
+        return False
     if sys.platform == "win32":
         from ctypes import byref, windll
         from ctypes.wintypes import BOOL
@@ -144,13 +159,14 @@ class SmoothWheel(QObject):
             return False
         angle = event.angleDelta()
         lines = QApplication.wheelScrollLines()
-        if ((self.wheel_scale == 1 and not enabled()) or not lines or not event.pixelDelta().isNull() or
+        scale = self.wheel_scale * _wheel_multiplier
+        if ((scale == 1 and not enabled()) or not lines or not event.pixelDelta().isNull() or
                 event.phase() != Qt.NoScrollPhase or event.modifiers() != Qt.NoModifier or
                 not angle.y() or abs(angle.x()) >= abs(angle.y())):
             self._stop()
             return False
         current = self.bar.value()
-        step = max(1, round(abs(angle.y()) * max(1, self.bar.singleStep()) * lines * self.wheel_scale / 120))
+        step = max(1, round(abs(angle.y()) * max(1, self.bar.singleStep()) * lines * scale / 120))
         if angle.y() > 0:
             step = -step
         ahead = (self.target if self.target is not None else current) - current

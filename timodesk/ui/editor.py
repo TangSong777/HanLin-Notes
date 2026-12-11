@@ -69,7 +69,7 @@ from ..store import date_countdown, TYPE_LABELS, Library, Note
 from ..secrets import SecretError, current_vault
 from .dialogs import VaultDialog, confirm
 from .dialogs import error as dlg_error
-from .theme import C, ChoiceBox, NOTE_COLORS, READING_SIZE, color_icon, reading_font
+from .theme import C, ChoiceBox, NOTE_COLORS, color_icon, reading_font, reading_size
 from .thumbnails import file_revision, rounded_thumbnail
 from .motion import FAST, SmoothWheel, fade_in
 from .visuals import glyph
@@ -168,7 +168,7 @@ class MarkdownEdit(QPlainTextEdit):
         self.setObjectName("Editor")
         self.setPlaceholderText(placeholder)
         self.setTabChangesFocus(True)
-        self.setFont(reading_font(self.font(), READING_SIZE))
+        self.setFont(reading_font(self.font(), reading_size()))
 
     def insertFromMimeData(self, source):  # noqa: N802
         if source.hasImage():
@@ -558,7 +558,7 @@ class NoteEditor(QWidget):
         self.edit.imageDropped.connect(self._insert_image_file)
         self.edit_panel = self._text_panel(self.edit, "Markdown", "SourceSheet")
         self.preview = QTextBrowser(objectName="Preview")
-        self.preview.setFont(reading_font(self.preview.font(), READING_SIZE))
+        self.preview.setFont(reading_font(self.preview.font(), reading_size()))
         self._preview_wheel = SmoothWheel(self.preview, wheel_scale=0.5, wheel_duration=175)
         self.preview.setOpenExternalLinks(True)
         self.preview.setOpenLinks(False)

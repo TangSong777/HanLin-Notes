@@ -282,6 +282,7 @@ class InputDialog(FramelessDialog):
         lay.setSpacing(10)
 
         lab = QLabel(label, objectName="FieldLabel")
+        lab.setWordWrap(True)
         lay.addWidget(lab)
 
         self.edit = QLineEdit()
@@ -316,7 +317,10 @@ class InputDialog(FramelessDialog):
         row.addWidget(b_ok)
         lay.addLayout(row)
 
-        self.setMinimumWidth(420)
+        if self.settings_frame:
+            self.setFixedWidth(min(420, self.settings_work_area().width()))
+        else:
+            self.setMinimumWidth(420)
         self.adjustSize()
         self.add_edge()
         self.edit.setFocus()
@@ -466,16 +470,15 @@ class BackupDialog(FramelessDialog):
     """备份列表：立即备份、从备份恢复。"""
 
     def __init__(self, parent, lib):
-        super().__init__(parent, "备份与恢复")
-        from PyQt5.QtWidgets import QHBoxLayout, QListWidget
-
+        super().__init__(parent, "备份与恢复", settings_frame=True)
         self.lib = lib
         self.restored = False
-        self.setFixedSize(574, 456)
+        work = self.settings_work_area()
+        self.setFixedSize(min(574, work.width()), min(456, work.height()))
 
         lay = QVBoxLayout(self.body)
-        lay.setContentsMargins(28, 22, 28, 22)
-        lay.setSpacing(12)
+        lay.setContentsMargins(20, 12, 20, 12)
+        lay.setSpacing(10)
 
         tip = QLabel(
             "每次启动最多每天自动备份一次，只保留最近 7 份。备份包含笔记正文与库结构，不含图片附件。",
@@ -489,6 +492,7 @@ class BackupDialog(FramelessDialog):
         header.addStretch(1)
         b_now = _button("立即备份", "Plain")
         b_now.clicked.connect(self._make_now)
+        b_now.setAutoDefault(False)
         header.addWidget(b_now)
         lay.addLayout(header)
 
@@ -498,22 +502,28 @@ class BackupDialog(FramelessDialog):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         lay.addWidget(self.list, 1)
 
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        status_row = QHBoxLayout()
+        self.status = QLabel(objectName="FieldLabel")
+        self.status.setWordWrap(True)
+        status_row.addWidget(self.status, 1)
         b_open = _button("打开备份目录", "Link")
         b_open.clicked.connect(self._open_dir)
-        row.addWidget(b_open)
+        b_open.setAutoDefault(False)
+        status_row.addWidget(b_open)
+        lay.addLayout(status_row)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
         row.addStretch(1)
         b_close = _button("关闭", "Plain")
         b_close.clicked.connect(self.accept)
+        b_close.setDefault(True)
         row.addWidget(b_close)
         self.b_restore = _button("恢复所选", "Primary")
+        self.b_restore.setAutoDefault(False)
         self.b_restore.clicked.connect(self._restore)
         row.addWidget(self.b_restore)
         lay.addLayout(row)
-
-        self.status = QLabel(objectName="FieldLabel")
-        lay.addWidget(self.status)
         self._reload()
 
     def _reload(self):
@@ -587,38 +597,37 @@ class SettingsDialog(FramelessDialog):
     """系列设置。字段留在对话框内，保存时一起写入。"""
 
     def __init__(self, parent, settings, theme_mode: str, sort_mode: str, section_index=0):
-        super().__init__(parent, "设置")
-        from PyQt5.QtCore import QSize
+        super().__init__(parent, "设置", settings_frame=True)
         from PyQt5.QtWidgets import (
             QBoxLayout,
             QCheckBox,
             QScrollArea,
-            QSpinBox,
             QTabWidget,
             QWidget,
         )
+        from .theme import ChoiceBox, SettingsSpinBox, available_text_fonts
 
         self.setWindowTitle("寒淋笔记 · 设置")
-        self.setWindowIcon(app_icon())
-        self._bar.setObjectName("SeriesSettingsTitleBar")
-        self._bar.setFixedHeight(46)
-        icon = QLabel()
-        icon.setPixmap(app_icon().pixmap(QSize(26, 26)))
-        self._bar.layout().insertWidget(0, icon)
         self.settings = settings
         self.theme_changed = False
         self._orig_theme = theme_mode or "light"
-        work_area = parent.screen().availableGeometry() if parent else self.screen().availableGeometry()
-        width = min(600, work_area.width() - 24)
-        self.setFixedSize(width, min(454, work_area.height() - 24))
+        work_area = self.settings_work_area()
+        width = max(1, min(600, work_area.width()))
+        self.setFixedSize(width, max(1, min(454, work_area.height())))
 
         lay = QVBoxLayout(self.body)
-        lay.setContentsMargins(20, 12, 20, 14)
-        lay.setSpacing(12)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        surface = QFrame(objectName="SeriesSettingsContent")
+        content = QVBoxLayout(surface)
+        content.setContentsMargins(20, 12, 20, 0)
+        content.setSpacing(0)
         tabs = QTabWidget(objectName="SeriesSettingsTabs")
+        tabs.setProperty("compact", width < 370)
         tabs.tabBar().setExpanding(False)
         tabs.setAccessibleName("设置分类")
-        lay.addWidget(tabs, 1)
+        content.addWidget(tabs)
+        lay.addWidget(surface, 1)
 
         def section(title: str):
             scroll = QScrollArea(objectName="SeriesSettingsScroll")
@@ -627,60 +636,99 @@ class SettingsDialog(FramelessDialog):
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             page = QWidget(objectName="SeriesSettingsPage")
             fields = QVBoxLayout(page)
-            fields.setContentsMargins(0, 16, 4, 8)
-            fields.setSpacing(8)
+            fields.setContentsMargins(0, 12, 4, 8)
+            fields.setSpacing(10)
             scroll.setWidget(page)
             tabs.addTab(scroll, title)
             return fields
 
-        def field(layout, label: str, widget) -> None:
-            caption = QLabel(label, objectName="FieldLabel")
+        def group(page, title: str):
+            panel = QFrame(objectName="SeriesSettingsCard")
+            fields = QVBoxLayout(panel)
+            fields.setContentsMargins(14, 10, 14, 12)
+            fields.setSpacing(8)
+            fields.addWidget(QLabel(title, objectName="FieldHeading"))
+            page.addWidget(panel)
+            return fields
+
+        def field(layout, label: str, widget, *, wide=False) -> None:
+            caption = QLabel(label, objectName="SettingName")
             caption.setBuddy(widget)
             widget.setAccessibleName(label)
-            layout.addWidget(caption)
-            layout.addWidget(widget)
+            if wide or width < 390:
+                layout.addWidget(caption)
+                layout.addWidget(widget)
+            else:
+                row = QHBoxLayout()
+                row.setSpacing(12)
+                row.addWidget(caption, 1)
+                widget.setFixedWidth(224)
+                row.addWidget(widget)
+                layout.addLayout(row)
 
         general = section("常规")
         appearance = section("外观")
         data = section("数据")
         about = section("关于")
 
-        from .theme import ChoiceBox
-
+        theme_options = group(appearance, "主题和动画")
         self.cmb_theme = ChoiceBox()
         for key, text in (("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")):
             self.cmb_theme.addItem(text, key)
         idx = max(0, self.cmb_theme.findData(theme_mode or "light"))
         self.cmb_theme.setCurrentIndex(idx)
-        field(appearance, "颜色主题", self.cmb_theme)
+        field(theme_options, "颜色主题", self.cmb_theme)
+        self.chk_animations = QCheckBox("启用界面动画")
+        self.chk_animations.setChecked(bool(settings.get("animations_enabled", True)))
+        theme_options.addWidget(self.chk_animations)
 
-        from .theme import available_text_fonts
-
+        reading = group(appearance, "正文显示")
         self.cmb_font = ChoiceBox()
         for label, family in available_text_fonts():
             self.cmb_font.addItem(label, family)
         self.cmb_font.setCurrentIndex(
             max(0, self.cmb_font.findData(settings.get("font_family", "宋体")))
         )
-        field(appearance, "正文字体", self.cmb_font)
+        field(reading, "正文字体", self.cmb_font)
+        self.spin_font_size = SettingsSpinBox()
+        self.spin_font_size.setRange(12, 28)
+        self.spin_font_size.setSuffix(" px")
+        try:
+            size = int(settings.get("reading_size", 16))
+        except (TypeError, ValueError, OverflowError):
+            size = 16
+        self.spin_font_size.setValue(size)
+        field(reading, "正文字号", self.spin_font_size)
         appearance.addStretch(1)
 
+        listing = group(general, "笔记列表")
         self.cmb_sort = ChoiceBox()
         for key, text in (("updated", "最近更新"), ("created", "最近创建"), ("title", "标题")):
             self.cmb_sort.addItem(text, key)
-        self.cmb_sort.setCurrentIndex(max(0, self.cmb_sort.findData(sort_mode or "updated")))
-        field(general, "默认排序", self.cmb_sort)
+        self.cmb_sort.setCurrentIndex(max(0, self.cmb_sort.findData(sort_mode or "created")))
+        field(listing, "默认排序", self.cmb_sort)
+        mouse = group(general, "滚动")
+        self.cmb_wheel = ChoiceBox()
+        for multiplier, label in ((0.5, "慢速 · 50%"), (0.75, "较慢 · 75%"), (1.0, "标准 · 100%"),
+                                  (1.25, "较快 · 125%"), (1.5, "快速 · 150%"), (2.0, "高速 · 200%")):
+            self.cmb_wheel.addItem(label, multiplier)
+        idx = self.cmb_wheel.findData(settings.get("wheel_multiplier", 1.0))
+        self.cmb_wheel.setCurrentIndex(idx if idx >= 0 else self.cmb_wheel.findData(1.0))
+        field(mouse, "鼠标滚轮速度", self.cmb_wheel)
         general.addStretch(1)
 
+        storage = group(data, "数据文件夹")
         path = QLineEdit(str(settings.root.resolve()))
         path.setReadOnly(True)
-        field(data, "数据文件夹", path)
+        path.setAccessibleName("数据文件夹")
+        path.setToolTip(path.text())
+        storage.addWidget(path)
         if parent is not None:
             open_data = _button("打开数据文件夹")
             backups = _button("本地备份…")
             open_data.clicked.connect(parent.open_data_dir)
-            backups.clicked.connect(parent.backup_dialog)
-            available = width - lay.contentsMargins().left() - lay.contentsMargins().right() - 18
+            backups.clicked.connect(lambda: parent.backup_dialog(owner=self))
+            available = width - 2 * (20 + 14) - 24
             direction = (QBoxLayout.LeftToRight if open_data.sizeHint().width() + backups.sizeHint().width() + 8 <= available
                          else QBoxLayout.TopToBottom)
             data_actions = QBoxLayout(direction)
@@ -689,54 +737,58 @@ class SettingsDialog(FramelessDialog):
             data_actions.addWidget(backups, alignment=Qt.AlignLeft)
             if direction == QBoxLayout.LeftToRight:
                 data_actions.addStretch(1)
-            data.addLayout(data_actions)
+            storage.addLayout(data_actions)
 
-        sync_head = QHBoxLayout()
-        sync_head.setSpacing(8)
-        sync_head.addWidget(QLabel("云同步", objectName="FieldHeading"))
-        sync_head.addStretch(1)
-        if parent is not None:
-            sync_open = _button("云同步…")
-            sync_open.clicked.connect(parent.open_sync_dialog)
-            sync_head.addWidget(sync_open)
-        data.addLayout(sync_head)
-
+        sync = group(data, "云同步")
         self.chk_auto_sync = QCheckBox("每 10 分钟自动云同步")
         self.chk_auto_sync.setChecked(bool((settings.get("sync") or {}).get("autoSync", True)))
-        data.addWidget(self.chk_auto_sync)
+        sync.addWidget(self.chk_auto_sync)
         sync_hint = QLabel("配对后生效。关闭后仍可手动同步。", objectName="FieldLabel")
         sync_hint.setWordWrap(True)
-        data.addWidget(sync_hint)
+        sync.addWidget(sync_hint)
+        if parent is not None:
+            sync_open = _button("云同步…")
+            sync_open.clicked.connect(lambda: parent.open_sync_dialog(owner=self))
+            sync.addWidget(sync_open, alignment=Qt.AlignLeft)
 
-        self.spin_trash = QSpinBox()
+        trash = group(data, "回收站")
+        self.spin_trash = SettingsSpinBox()
         self.spin_trash.setRange(0, 3650)
-        self.spin_trash.setValue(int(settings.get("trash_days", 0) or 0))
+        try:
+            days = int(settings.get("trash_days", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            days = 0
+        self.spin_trash.setValue(max(0, min(3650, days)))
         self.spin_trash.setSuffix(" 天")
         self.spin_trash.setSpecialValueText("不自动清理")
-        field(data, "回收站清理周期", self.spin_trash)
+        field(trash, "自动清理周期", self.spin_trash)
 
         hint = QLabel(
             "设定天数后，程序启动时会永久删除超过该期限的回收站笔记。",
             objectName="FieldLabel",
         )
         hint.setWordWrap(True)
-        data.addWidget(hint)
+        trash.addWidget(hint)
         data.addStretch(1)
 
         from .. import __version__
 
-        about.addWidget(QLabel("寒淋笔记", objectName="AboutTitle"))
-        about.addWidget(QLabel(f"版本 {__version__}", objectName="FieldLabel"))
+        product = group(about, "寒淋笔记")
+        product.addWidget(QLabel(f"版本 {__version__}", objectName="FieldLabel"))
         if parent is not None:
             details = _button("快捷键与库统计…")
-            details.clicked.connect(parent.show_about)
-            about.addWidget(details, alignment=Qt.AlignLeft)
+            details.clicked.connect(lambda: parent.show_about(owner=self))
+            product.addWidget(details, alignment=Qt.AlignLeft)
         about.addStretch(1)
 
+        footer = QFrame(objectName="SeriesSettingsFooter")
+        actions = QVBoxLayout(footer)
+        actions.setContentsMargins(20, 10, 20, 12)
+        actions.setSpacing(8)
         self.message = QLabel("", objectName="SeriesSettingsError")
         self.message.setWordWrap(True)
         self.message.hide()
-        lay.addWidget(self.message)
+        actions.addWidget(self.message)
         btns = QHBoxLayout()
         btns.setSpacing(8)
         btns.addStretch(1)
@@ -752,12 +804,12 @@ class SettingsDialog(FramelessDialog):
         done.setDefault(True)
         done.clicked.connect(self.accept)
         btns.addWidget(done)
-        lay.addLayout(btns)
+        actions.addLayout(btns)
+        lay.addWidget(footer)
 
         self.cmb_theme.currentIndexChanged.connect(self._on_theme)
         tabs.setCurrentIndex(section_index)
         tabs.tabBar().setFocus()
-        self.add_edge()
 
     def _on_theme(self, _idx: int) -> None:
         self.theme_changed = self.cmb_theme.currentData() != self._orig_theme
@@ -768,6 +820,9 @@ class SettingsDialog(FramelessDialog):
         self.settings.update({
             "theme_mode": self.cmb_theme.currentData(),
             "font_family": self.cmb_font.currentData(),
+            "reading_size": self.spin_font_size.value(),
+            "animations_enabled": self.chk_animations.isChecked(),
+            "wheel_multiplier": self.cmb_wheel.currentData(),
             "trash_days": int(self.spin_trash.value()),
             "sort_mode": self.cmb_sort.currentData(),
             "sync": sync,
@@ -804,19 +859,30 @@ class AboutDialog(FramelessDialog):
     ]
 
     def __init__(self, parent, lib, version: str):
-        super().__init__(parent, "关于")
-        from PyQt5.QtWidgets import QHBoxLayout
+        super().__init__(parent, "关于", settings_frame=True)
+        from PyQt5.QtWidgets import QScrollArea, QWidget
 
-        self.setFixedSize(520, 540)
+        work = self.settings_work_area()
+        self.setFixedSize(min(520, work.width()), min(540, work.height()))
 
-        lay = QVBoxLayout(self.body)
-        lay.setContentsMargins(32, 24, 32, 22)
+        shell = QVBoxLayout(self.body)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        scroll = QScrollArea(objectName="SeriesSettingsScroll")
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        shell.addWidget(scroll, 1)
+        page = QWidget(objectName="SeriesSettingsPage")
+        scroll.setWidget(page)
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 12, 20, 12)
         lay.setSpacing(10)
 
         title = QLabel("寒淋笔记", objectName="AboutTitle")
         lay.addWidget(title)
 
-        sub = QLabel(f"版本 {version} · Windows 本地笔记，数据只在自己电脑上", objectName="FieldLabel")
+        sub = QLabel(f"版本 {version}", objectName="FieldLabel")
         lay.addWidget(sub)
 
         notes = [n for n in lib.notes.values() if n.state != "trash"]
@@ -828,6 +894,7 @@ class AboutDialog(FramelessDialog):
             f"{len(topics)} 个主题 · {len(notes)} 条笔记 · {att} 个附件 · 约 {chars:,} 字",
             objectName="LibraryStats",
         )
+        stat.setWordWrap(True)
         lay.addWidget(stat)
 
         lab = QLabel("快捷键", objectName="SideSection")
@@ -839,19 +906,24 @@ class AboutDialog(FramelessDialog):
             k.setFixedWidth(120)
             row.addWidget(k)
             d = QLabel(desc, objectName="FieldLabel")
+            d.setWordWrap(True)
             row.addWidget(d, 1)
             lay.addLayout(row)
 
         lay.addStretch(1)
-        bottom = QHBoxLayout()
+        footer = QFrame(objectName="SeriesSettingsFooter")
+        bottom = QHBoxLayout(footer)
+        bottom.setContentsMargins(20, 10, 20, 12)
         path = QLabel(f"数据目录：{Path(lib.root).resolve()}", objectName="FieldLabel")
         path.setToolTip(str(lib.root))
         path.setMinimumWidth(10)
         bottom.addWidget(path, 1)
-        btn = _button("好", "Primary")
+        btn = _button("关闭", "Primary")
+        btn.setMinimumWidth(84)
+        btn.setDefault(True)
         btn.clicked.connect(self.accept)
         bottom.addWidget(btn)
-        lay.addLayout(bottom)
+        shell.addWidget(footer)
 
 
 class TrashTopicsDialog(FramelessDialog):

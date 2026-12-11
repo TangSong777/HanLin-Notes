@@ -1870,22 +1870,29 @@ class MainWindow(QMainWindow):
         from .dialogs import SettingsDialog
 
         previous_font = self.settings.get("font_family", "宋体")
+        previous_size = self.settings.get("reading_size", 16)
         dlg = SettingsDialog(
             self,
             self.settings,
             self.settings.get("theme_mode", "light"),
-            getattr(self, "sort_mode", "updated"),
+            getattr(self, "sort_mode", "created"),
             section_index,
         )
         if dlg.exec_() != QDialog.Accepted:
             return
+        from .motion import configure as configure_motion
+        from .theme import set_reading_size
+
+        configure_motion(animations=self.settings.get("animations_enabled", True),
+                         wheel_multiplier=self.settings.get("wheel_multiplier", 1.0))
+        set_reading_size(self.settings.get("reading_size", 16))
         if dlg.theme_changed:
             self.set_theme(self.settings.get("theme_mode", "light"))
         want_sort = dlg.cmb_sort.currentData()
-        if want_sort != getattr(self, "sort_mode", "updated"):
+        if want_sort != getattr(self, "sort_mode", "created"):
             self.set_sort(want_sort)
         want_font = dlg.cmb_font.currentData()
-        if want_font != previous_font:
+        if want_font != previous_font or self.settings.get("reading_size", 16) != previous_size:
             self.apply_font(want_font)
         sync_cfg = self.settings.get("sync") or {}
         if sync_cfg.get("enabled") and sync_cfg.get("autoSync", True) and not self._sync_paired():
@@ -1897,7 +1904,8 @@ class MainWindow(QMainWindow):
         from .theme import READING_SIZE, app_qss, reading_font, set_text_font
 
         family = set_text_font(family)
-        self.settings.set("font_family", family)
+        if self.settings.get("font_family") != family:
+            self.settings.set("font_family", family)
 
         app = QApplication.instance()
         app.setStyleSheet(app_qss())
@@ -1982,12 +1990,12 @@ class MainWindow(QMainWindow):
         n = self.lib.purge_attachments(unused)
         self._toast(f"已清理 {n} 个文件")
 
-    def backup_dialog(self):
+    def backup_dialog(self, *, owner=None):
         from .dialogs import BackupDialog
 
         if not self.save_now():
             return
-        d = BackupDialog(self, self.lib)
+        d = BackupDialog(owner if owner is not None else self, self.lib)
         if d.exec_() and d.restored:
             self.editor.set_note(None)
             self.refresh_topics()
@@ -2011,7 +2019,7 @@ class MainWindow(QMainWindow):
             return False
         return bool(server and data.get(server))
 
-    def open_sync_dialog(self):
+    def open_sync_dialog(self, *, owner=None):
         from .sync_ui import SyncDialog
 
         if self.autosync.running():
@@ -2021,7 +2029,7 @@ class MainWindow(QMainWindow):
             return
         self.autosync.pause()
         try:
-            dlg = SyncDialog(self, self.settings, self.lib)
+            dlg = SyncDialog(owner if owner is not None else self, self.settings, self.lib, autosync=self.autosync)
             dlg.exec_()
             if dlg.restored:
                 self._reload_library()
@@ -2040,7 +2048,6 @@ class MainWindow(QMainWindow):
         self.view = ("all", None)
         self.refresh_topics()
         self.select_nav("all")
-        self._reload_notes(animate=True)
         self._toast("笔记库已更新")
 
     def _toast(self, text: str, ms: int = 1600):
@@ -2154,12 +2161,12 @@ class MainWindow(QMainWindow):
             self.refresh_topics()
             self._reload_notes(animate=True)
 
-    def show_about(self):
+    def show_about(self, *, owner=None):
         from timodesk import __version__
 
         from .dialogs import AboutDialog
 
-        AboutDialog(self, self.lib, __version__).exec_()
+        AboutDialog(owner if owner is not None else self, self.lib, __version__).exec_()
 
     def _restore_geometry(self):
         try:

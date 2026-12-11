@@ -257,7 +257,8 @@ def run():
     root = data_dir()
     _install_excepthook(root)
     # 字体要在生成 QSS 之前定下来，否则样式表里写的是旧字体
-    from .ui.theme import set_text_font
+    from .ui.theme import set_reading_size, set_text_font
+    from .ui.motion import configure as configure_motion
 
     apply_theme(app, "light")
     app.setWindowIcon(app_icon())
@@ -295,6 +296,9 @@ def run():
         vault = SecretVault(settings)
         use_vault(vault)
         set_text_font(settings.get("font_family", "宋体"))
+        set_reading_size(settings.get("reading_size", 16))
+        configure_motion(animations=settings.get("animations_enabled", True),
+                         wheel_multiplier=settings.get("wheel_multiplier", 1.0))
         apply_theme(app, resolve_theme_mode(settings.get("theme_mode", "light")))
         return _run_primary(app, root, settings, instance)
     finally:
