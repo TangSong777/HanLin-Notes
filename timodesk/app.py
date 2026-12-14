@@ -23,6 +23,7 @@ from .instance import LibraryInstance
 from .render import warm_up as _warm_up_render
 from .secrets import SecretVault, current_vault, use_vault
 from .settings import Settings
+from .startup import StartupEntry
 from .vault import Vault as DataVault, VaultError
 from .store import Library
 from .ui.main_window import MainWindow
@@ -385,6 +386,16 @@ def _run_primary(app, root, settings, instance):
         if dlg.exec_() != QDialog.Accepted:
             return 0
 
+    startup = StartupEntry.for_app()
+    if startup is not None:
+        try:
+            with startup.change(settings.get("start_with_windows", True)):
+                pass
+        except OSError as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("无法更新 Windows 登录启动项：%s", exc)
+
     backup_pending = False
     try:
         from .backup import due as _backup_due
@@ -401,7 +412,7 @@ def _run_primary(app, root, settings, instance):
     except Exception:
         purged = 0
 
-    win = MainWindow(lib)
+    win = MainWindow(lib, startup=startup)
     win.settings = settings
     tray = TrayIcon(win)
     win.tray = tray

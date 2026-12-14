@@ -1,4 +1,5 @@
 #define HanLinProduct "Notes"
+#define HanLinAppIcon "..\assets\hanlin-notes.ico"
 #define MyAppName "寒淋笔记"
 #define SetupIntroZh "在本机整理笔记、文章和图片。升级便携版时，可以选择原来的程序文件夹。"
 #define SetupIntroEn "Organize notes, articles and images on this computer. To upgrade a portable copy, select its existing folder."
@@ -23,7 +24,6 @@ VersionInfoVersion={#MyAppVersion}
 DefaultDirName={localappdata}\Programs\HanLin\HanLin-Notes
 PrivilegesRequired=lowest
 OutputBaseFilename=HanLin-Notes-Setup-{#MyAppVersion}
-SetupIconFile=..\assets\hanlin-notes.ico
 UninstallDisplayIcon={app}\HanLin-Notes.exe
 CloseApplicationsFilter=*.exe,*.dll,*.pyd
 
@@ -37,3 +37,15 @@ Name: "{group}\寒淋笔记"; Filename: "{app}\HanLin-Notes.exe"; WorkingDir: "{
 
 [Run]
 Filename: "{app}\HanLin-Notes.exe"; WorkingDir: "{app}"; Description: "{cm:HanLinLaunch,{cm:HanLinNotesName}}"; Flags: postinstall nowait skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  RunKey, Command: string;
+begin
+  if CurUninstallStep <> usUninstall then exit;
+  RunKey := 'Software\Microsoft\Windows\CurrentVersion\Run';
+  if RegQueryStringValue(HKCU, RunKey, 'HanLin-Notes', Command) and
+     (CompareText(Command, '"' + ExpandConstant('{app}\HanLin-Notes.exe') + '"') = 0) then
+    RegDeleteValue(HKCU, RunKey, 'HanLin-Notes');
+end;

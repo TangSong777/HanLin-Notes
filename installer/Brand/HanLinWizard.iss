@@ -1,5 +1,6 @@
 ; Shared by HanLin-IME, HanLin-Notes and HanLin-ToDo. Inno Setup 6.6 or newer.
 [Setup]
+SetupIconFile={#HanLinAppIcon}
 WizardStyle=modern light excludelightcontrols hidebevels
 WizardBackColor=#FFFCF9
 WizardImageFile=Brand\HanLin-Welcome.png

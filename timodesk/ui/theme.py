@@ -595,9 +595,11 @@ QTabWidget#SeriesSettingsTabs[compact="true"] QTabBar::tab {{
     min-width: 44px; margin-right: 3px; padding: 0 5px;
 }}
 QTabWidget#SeriesSettingsTabs QTabBar::tab:hover {{ background: {C['hover_bg']}; }}
+QTabWidget#SeriesSettingsTabs QTabBar::tab:pressed {{ background: {C['press_bg']}; }}
 QTabWidget#SeriesSettingsTabs QTabBar::tab:selected {{
     background: {C['checked_bg']}; color: {C['accent_text']};
 }}
+QTabWidget#SeriesSettingsTabs QTabBar::tab:selected:pressed {{ background: {C['press_bg']}; }}
 QTabWidget#SeriesSettingsTabs QTabBar::tab:selected:focus {{ border-color: {C['accent_text']}; }}
 #SeriesSettingsWindow QLabel#SettingName {{ font-size: {int(13 * s)}px; }}
 #SeriesSettingsWindow QLabel#FieldLabel {{ font-size: {int(13 * s)}px; }}

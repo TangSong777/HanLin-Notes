@@ -596,7 +596,7 @@ class BackupDialog(FramelessDialog):
 class SettingsDialog(FramelessDialog):
     """系列设置。字段留在对话框内，保存时一起写入。"""
 
-    def __init__(self, parent, settings, theme_mode: str, sort_mode: str, section_index=0):
+    def __init__(self, parent, settings, theme_mode: str, sort_mode: str, section_index=0, *, startup=None):
         super().__init__(parent, "设置", settings_frame=True)
         from PyQt5.QtWidgets import (
             QBoxLayout,
@@ -609,6 +609,7 @@ class SettingsDialog(FramelessDialog):
 
         self.setWindowTitle("寒淋笔记 · 设置")
         self.settings = settings
+        self.startup = startup
         self.theme_changed = False
         self._orig_theme = theme_mode or "light"
         work_area = self.settings_work_area()
@@ -625,6 +626,7 @@ class SettingsDialog(FramelessDialog):
         tabs = QTabWidget(objectName="SeriesSettingsTabs")
         tabs.setProperty("compact", width < 370)
         tabs.tabBar().setExpanding(False)
+        tabs.tabBar().setCursor(Qt.PointingHandCursor)
         tabs.setAccessibleName("设置分类")
         content.addWidget(tabs)
         lay.addWidget(surface, 1)
@@ -700,6 +702,12 @@ class SettingsDialog(FramelessDialog):
         self.spin_font_size.setValue(size)
         field(reading, "正文字号", self.spin_font_size)
         appearance.addStretch(1)
+
+        if startup is not None:
+            launch = group(general, "启动")
+            self.chk_start_with_windows = QCheckBox("登录 Windows 后自动打开寒淋笔记")
+            self.chk_start_with_windows.setChecked(bool(settings.get("start_with_windows", True)))
+            launch.addWidget(self.chk_start_with_windows)
 
         listing = group(general, "笔记列表")
         self.cmb_sort = ChoiceBox()
@@ -817,7 +825,7 @@ class SettingsDialog(FramelessDialog):
     def apply(self) -> None:
         sync = dict(self.settings.get("sync") or {})
         sync["autoSync"] = self.chk_auto_sync.isChecked()
-        self.settings.update({
+        values = {
             "theme_mode": self.cmb_theme.currentData(),
             "font_family": self.cmb_font.currentData(),
             "reading_size": self.spin_font_size.value(),
@@ -826,13 +834,20 @@ class SettingsDialog(FramelessDialog):
             "trash_days": int(self.spin_trash.value()),
             "sort_mode": self.cmb_sort.currentData(),
             "sync": sync,
-        })
+        }
+        if self.startup is None:
+            self.settings.update(values)
+            return
+        enabled = self.chk_start_with_windows.isChecked()
+        values["start_with_windows"] = enabled
+        with self.startup.change(enabled):
+            self.settings.update(values)
 
     def accept(self) -> None:
         try:
             self.apply()
         except OSError as exc:
-            self.message.setText("无法保存设置。请检查数据文件夹权限后重试。")
+            self.message.setText("无法保存设置，请检查权限后重试。")
             details = str(exc)
             self.message.setToolTip(details)
             self.message.setAccessibleDescription(details)

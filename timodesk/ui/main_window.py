@@ -92,7 +92,7 @@ SWP_RECALCULATE_FRAME = 0x0037  # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAM
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, lib: Library, parent=None):
+    def __init__(self, lib: Library, parent=None, *, startup=None):
         super().__init__(parent)
         self.lib = lib
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window | Qt.WindowSystemMenuHint
@@ -108,6 +108,7 @@ class MainWindow(QMainWindow):
         self.tray = None
         self.setAcceptDrops(True)
         self.settings = Settings(self.lib.root)
+        self.startup = startup
         self.sort_mode = self.settings.get("sort_mode", "created")
         self.topic_filter = self.settings.get("topic_filter", "active")
         if self.topic_filter not in ("active", "archived", "all"):
@@ -1877,6 +1878,7 @@ class MainWindow(QMainWindow):
             self.settings.get("theme_mode", "light"),
             getattr(self, "sort_mode", "created"),
             section_index,
+            startup=self.startup,
         )
         if dlg.exec_() != QDialog.Accepted:
             return

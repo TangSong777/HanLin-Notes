@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PyQt5.QtCore import QPoint, QRect, QTimer
+from PyQt5.QtCore import QPoint, QRect, QTimer, Qt
 from PyQt5.QtWidgets import QApplication, QPushButton, QTabWidget
 
 from timodesk.settings import Settings
@@ -40,7 +40,10 @@ lib.save()
 st = Settings(ROOT)
 
 dlg = SettingsDialog(None, st, "dark", "title")
+tabs = dlg.findChild(QTabWidget)
 check("继承无边框对话框", type(dlg).__mro__[1].__name__ == "FramelessDialog")
+check("设置分类使用手形指针", tabs.tabBar().cursor().shape() == Qt.PointingHandCursor)
+check("设置分类提供按下反馈", "QTabBar::tab:pressed" in theme.app_qss())
 check("读取外观初值", dlg.cmb_theme.currentData() == "dark")
 check("读取排序初值", dlg.cmb_sort.currentData() == "title")
 check("回收站默认 0", dlg.spin_trash.value() == 0)
@@ -150,6 +153,33 @@ if other_fonts:
 
 motion.configure()
 theme.set_reading_size(16)
+
+if sys.platform == "win32":
+    import winreg
+    from uuid import uuid4
+    from timodesk.startup import StartupEntry
+
+    startup = StartupEntry(r'"C:\测试目录\HanLin-Notes.exe"')
+    startup.KEY = "Software\\HanLin-Notes-Test-" + uuid4().hex
+    try:
+        boot = SettingsDialog(None, st, "light", "title", startup=startup)
+        check("登录启动默认开启", boot.chk_start_with_windows.isChecked())
+        boot.apply()
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, startup.KEY) as key:
+            check("保存启动项使用完整带引号的程序路径",
+                  winreg.QueryValueEx(key, startup.NAME) == (startup.command, winreg.REG_SZ))
+        boot.chk_start_with_windows.setChecked(False)
+        with patch.object(st, "save", side_effect=PermissionError("模拟磁盘写入失败")):
+            boot.accept()
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, startup.KEY) as key:
+            check("保存失败恢复启动项并保留草稿", winreg.QueryValueEx(key, startup.NAME)[0] == startup.command
+                  and st.get("start_with_windows") is True and not boot.message.isHidden())
+        boot.accept()
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, startup.KEY) as key:
+            check("关闭开机启动同时移除启动项", winreg.QueryInfoKey(key)[1] == 0
+                  and Settings(ROOT).get("start_with_windows") is False)
+    finally:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, startup.KEY)
 
 print(f"\ntotal: {ok} / {ok + fail}")
 sys.exit(0 if fail == 0 else 1)
