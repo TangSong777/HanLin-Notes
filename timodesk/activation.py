@@ -65,6 +65,39 @@ def forward_plain_launch() -> bool:
         ctypes.windll.user32.AllowSetForegroundWindow(owner)
         packet = b'""\n'  # Same request as the Qt client, with no import path.
         sent = win.DWORD()
-        return bool(write(pipe, packet, len(packet), ctypes.byref(sent), None) and sent.value == len(packet))
+        return bool(write(pipe, packet, len(packet), ctypes.byref(sent), None)
+                    and sent.value == len(packet) and wait_for_window(owner, timeout=0.4))
     finally:
         close(pipe)
+
+
+def wait_for_window(pid: int, timeout: float = 2.0) -> bool:
+    """Observe a real, visible Qt window before declaring the launch forwarded."""
+    import ctypes
+    from ctypes import wintypes as win
+    import time
+
+    user = ctypes.windll.user32
+    enum_proc = ctypes.WINFUNCTYPE(win.BOOL, win.HWND, win.LPARAM)
+    found = False
+    title = ctypes.create_unicode_buffer(32)
+
+    @enum_proc
+    def inspect(hwnd, _):
+        nonlocal found
+        owner = win.DWORD()
+        user.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(owner))
+        if owner.value == pid and user.IsWindowVisible(ctypes.c_void_p(hwnd)) and not user.IsIconic(ctypes.c_void_p(hwnd)):
+            user.GetWindowTextW(ctypes.c_void_p(hwnd), title, len(title))
+            # The owner can still be waiting at a startup dialog.
+            if title.value in {"寒淋笔记", "欢迎使用寒淋笔记", "寒淋笔记 · 解锁数据"}:
+                found = True
+                return False
+        return True
+
+    deadline = time.monotonic() + timeout
+    while True:
+        user.EnumWindows(inspect, 0)
+        if found or time.monotonic() >= deadline:
+            return found
+        time.sleep(0.025)

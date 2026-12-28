@@ -9,7 +9,7 @@ import time
 from PyQt5.QtCore import QLockFile, QObject
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 
-from .activation import instance_name
+from .activation import instance_name, wait_for_window
 
 
 class LibraryInstance(QObject):
@@ -39,6 +39,8 @@ class LibraryInstance(QObject):
                 return "busy"
             if self.lock.error() != QLockFile.LockFailedError:
                 return "busy"
+            if import_path is None:  # A repeated login launch must not raise the window.
+                return "forwarded"
             socket = QLocalSocket(self)
             socket.connectToServer(self.name)
             if socket.waitForConnected(100):
@@ -50,7 +52,9 @@ class LibraryInstance(QObject):
                 sent = not socket.bytesToWrite() or socket.waitForBytesWritten(250)
                 socket.disconnectFromServer()
                 socket.deleteLater()
-                return "forwarded" if sent else "busy"
+                if sent and (sys.platform != "win32" or (found and wait_for_window(pid))):
+                    return "forwarded"
+                return "busy"
             socket.abort()
             socket.deleteLater()
             time.sleep(0.05)
@@ -84,6 +88,12 @@ class LibraryInstance(QObject):
         if not isinstance(path, str):
             return
         if self.handler is None:
+            from PyQt5.QtWidgets import QApplication
+
+            dialog = QApplication.activeModalWidget()
+            if dialog is not None:
+                dialog.raise_()
+                dialog.activateWindow()
             self.pending.append(path)
         else:
             self.handler(path)

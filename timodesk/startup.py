@@ -19,7 +19,7 @@ class StartupEntry:
         self.command = command
 
     @contextmanager
-    def change(self, enabled: bool):
+    def change(self, enabled: bool, silent: bool = True):
         import winreg
 
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, self.KEY, 0,
@@ -28,8 +28,10 @@ class StartupEntry:
                 previous = winreg.QueryValueEx(key, self.NAME)
             except FileNotFoundError:
                 previous = None
-            desired = (self.command, winreg.REG_SZ) if enabled else None
-            if previous == desired or (not enabled and previous != (self.command, winreg.REG_SZ)):
+            tray_command = self.command + " --silent"
+            desired = (tray_command if silent else self.command, winreg.REG_SZ) if enabled else None
+            owned = previous in ((self.command, winreg.REG_SZ), (tray_command, winreg.REG_SZ))
+            if previous == desired or (not enabled and not owned):
                 yield
                 return
             if desired is None:

@@ -2,7 +2,7 @@
 
 用法：
     python tools/make-portable.py            # 全部重打，并同步到桌面上的日常使用目录
-    python tools/make-portable.py --skip-main  # 复用 dist/HanLin-Notes
+    python tools/make-portable.py --skip-main  # 复用上一次构建的程序目录
     python tools/make-portable.py --no-sync    # 只打包，不覆盖日常使用目录
 
 打完会自动把程序文件覆盖到「桌面/HanLin-Notes」（用户数据 Data/ 保持不动），
@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -192,18 +193,22 @@ def sync_install(src: Path, dst: Path) -> tuple[int, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-main", action="store_true")
-    parser.add_argument("--dist", type=Path, default=ROOT / "dist")
-    parser.add_argument("--work", type=Path, default=ROOT / "build")
+    staging = Path(tempfile.gettempdir()) / "HanLin-build" / "Notes"
+    parser.add_argument("--dist", type=Path)
+    parser.add_argument("--work", type=Path, default=staging / "build")
     parser.add_argument("--iscc", type=Path)
     parser.add_argument("--desktop", type=Path, help="覆盖日常使用目录（默认读注册表里的桌面）")
     parser.add_argument("--no-sync", action="store_true", help="不把新构建同步到日常使用目录")
     args = parser.parse_args()
-    dist, work = args.dist.resolve(), args.work.resolve()
-    app_dir = dist / "HanLin-Notes"
+    dist = (args.dist or ROOT / "dist").resolve()
+    work = args.work.resolve()
+    portable = dist if args.dist else staging / "dist"
+    app_dir = portable / "HanLin-Notes"
     iscc = args.iscc.resolve() if args.iscc else find_iscc()
     if not args.skip_main:
         work.mkdir(parents=True, exist_ok=True)
-        build_main(dist, work, app_dir)
+        build_main(portable, work, app_dir)
+    dist.mkdir(parents=True, exist_ok=True)
     build_setup(dist, app_dir, iscc)
     if not args.no_sync:
         target = (args.desktop or (desktop_dir() / "HanLin-Notes")).resolve()

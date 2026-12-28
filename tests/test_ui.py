@@ -37,6 +37,18 @@ def main():
     app.setStyle("Fusion")
     app.setStyleSheet(app_qss())
 
+    if sys.platform == "win32" and app.platformName() == "windows":
+        import os
+        from timodesk.activation import wait_for_window
+        from timodesk.app import WelcomeDialog
+
+        welcome = WelcomeDialog()
+        welcome.show()
+        app.processEvents()
+        check("主窗口尚未创建时可识别欢迎页", wait_for_window(os.getpid(), 0.1))
+        welcome.hide()
+        check("隐藏窗口不算唤回成功", not wait_for_window(os.getpid(), 0))
+
     lib = Library(ROOT / "lib").load()
     use_vault(SecretVault(Settings(lib.root)))
     topic = lib.add_topic("UI 测试")

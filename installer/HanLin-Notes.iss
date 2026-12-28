@@ -20,7 +20,8 @@ AppVersion={#MyAppVersion}
 AppPublisher=TangSong777
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription={#MyAppName} 安装程序
-VersionInfoVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoProductTextVersion={#MyAppVersion}
 DefaultDirName={localappdata}\Programs\HanLin\HanLin-Notes
 PrivilegesRequired=lowest
 OutputBaseFilename=HanLin-Notes-Setup-{#MyAppVersion}
@@ -41,11 +42,12 @@ Filename: "{app}\HanLin-Notes.exe"; WorkingDir: "{app}"; Description: "{cm:HanLi
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  RunKey, Command: string;
+  RunKey, Command, Exe: string;
 begin
   if CurUninstallStep <> usUninstall then exit;
   RunKey := 'Software\Microsoft\Windows\CurrentVersion\Run';
+  Exe := '"' + ExpandConstant('{app}\HanLin-Notes.exe') + '"';
   if RegQueryStringValue(HKCU, RunKey, 'HanLin-Notes', Command) and
-     (CompareText(Command, '"' + ExpandConstant('{app}\HanLin-Notes.exe') + '"') = 0) then
+     ((CompareText(Command, Exe) = 0) or (CompareText(Command, Exe + ' --silent') = 0)) then
     RegDeleteValue(HKCU, RunKey, 'HanLin-Notes');
 end;

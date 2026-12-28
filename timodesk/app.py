@@ -275,10 +275,11 @@ def run():
     _schedule_delete(delete_targets)
 
     cli = next((str(Path(a).resolve()) for a in args if a and Path(a).exists()), "")
+    silent = "--silent" in args and not cli
     instance = LibraryInstance(root, app)
-    ownership = instance.start(cli)
+    ownership = instance.start(None if silent else cli)
     if ownership != "primary":
-        if ownership == "busy":
+        if ownership == "busy" and not silent:
             error(None, "无法打开笔记库", "笔记库正由另一个实例使用，暂时无法唤出窗口。请稍后重试。")
         return 0 if ownership == "forwarded" else 1
     try:
@@ -301,7 +302,7 @@ def run():
         configure_motion(animations=settings.get("animations_enabled", True),
                          wheel_multiplier=settings.get("wheel_multiplier", 1.0))
         apply_theme(app, resolve_theme_mode(settings.get("theme_mode", "light")))
-        return _run_primary(app, root, settings, instance)
+        return _run_primary(app, root, settings, instance, silent=silent)
     finally:
         instance.close()
 
@@ -354,6 +355,7 @@ def _unlock_data_vault(root) -> DataVault:
             placeholder="这个库开了整库加密，输入整库密码才能打开",
             password=True,
         )
+        dlg.setWindowTitle("寒淋笔记 · 解锁数据")
         if dlg.exec_() != QDialog.Accepted:
             raise SystemExit(0)
         try:
@@ -364,7 +366,7 @@ def _unlock_data_vault(root) -> DataVault:
     raise SystemExit(0)
 
 
-def _run_primary(app, root, settings, instance):
+def _run_primary(app, root, settings, instance, *, silent=False):
     vault = current_vault()
     try:
         _unlock_data_vault(root)
@@ -389,7 +391,7 @@ def _run_primary(app, root, settings, instance):
     startup = StartupEntry.for_app()
     if startup is not None:
         try:
-            with startup.change(settings.get("start_with_windows", True)):
+            with startup.change(settings.get("start_with_windows", True), settings.get("silent_startup", True)):
                 pass
         except OSError as exc:
             import logging
@@ -418,12 +420,23 @@ def _run_primary(app, root, settings, instance):
     win.tray = tray
     tray.show()
     app.setQuitOnLastWindowClosed(False)
-    win.show()
+    if not silent:
+        win.show()
 
     if backup_pending:
         _schedule_backup(lib)
 
-    QTimer.singleShot(1200, lambda: _maybe_encrypt_passwords(lib, vault))
+    def prompt_when_visible():
+        if win.isVisible():
+            _maybe_encrypt_passwords(lib, vault)
+        else:
+            tray.window_shown.connect(schedule_prompt)
+
+    def schedule_prompt():
+        tray.window_shown.disconnect(schedule_prompt)
+        QTimer.singleShot(1200, prompt_when_visible)
+
+    QTimer.singleShot(1200, prompt_when_visible)
 
     def activate_existing(path):
         # 导入入口已移除：再次双击图标只把已有窗口拉出来

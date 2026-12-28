@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QAction, QApplication, QSystemTrayIcon
 
@@ -11,7 +11,15 @@ from .title_bar import app_icon
 from .tray_menu import TrayMenu
 
 
+def _native_visible(widget):
+    import ctypes
+
+    return bool(ctypes.windll.user32.IsWindowVisible(ctypes.c_void_p(int(widget.winId()))))
+
+
 class TrayIcon(QSystemTrayIcon):
+    window_shown = pyqtSignal()
+
     """托盘图标：左键唤出主窗口，右键展开菜单。"""
 
     def __init__(self, window, parent=None):
@@ -67,13 +75,19 @@ class TrayIcon(QSystemTrayIcon):
     def show_window(self):
         w = self.window
         if w is None:
-            return
+            return False
         if w.isMinimized():
             w.setWindowState(w.windowState() & ~Qt.WindowMinimized)
+        if not w._on_screen():
+            w._center_on_screen()
+        if sys.platform == "win32" and w.isVisible() and not _native_visible(w):
+            w.hide()
         w.show()
+        self.window_shown.emit()
         target = QApplication.activeModalWidget() or w
         target.raise_()
         target.activateWindow()
+        return _native_visible(target) if sys.platform == "win32" else target.isVisible()
 
     def toggle_window(self):
         if self.window.isVisible() and not self.window.isMinimized():

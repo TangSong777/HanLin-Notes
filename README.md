@@ -171,13 +171,13 @@ python run.py
 python tools/make-portable.py --dist <输出目录> --work <构建目录>
 ```
 
-不传 `--dist`/`--work` 时默认用仓库下的 `dist/` 与 `build/`。`tools/make-release.py <版本>` 只从默认的 `dist/` 取安装包整理发布资产，所以用自定义输出目录时，要把它复制回 `dist/` 再生成 `SHA256SUMS.txt`。
+默认将便携程序和构建中间文件放在系统临时目录的 `HanLin-build/Notes/dist/` 和 `HanLin-build/Notes/build/`，安装包仍写入仓库的 `dist/`。指定 `--dist` 时，便携程序和安装包都写入指定目录。运行 `tools/make-release.py <版本>` 前，请将自定义输出目录中的安装包复制回仓库的 `dist/`。
 
 打包完成后脚本会**自动把程序文件同步到桌面上的 `HanLin-Notes`**（路径从注册表的桌面位置读，`Data/` 一律不动），所以平时跑这一条命令，桌面上那份就是最新的。目标位置可用 `--desktop <目录>` 指定，`--no-sync` 则只打包不同步。
 
 产物：
 
-- `dist/HanLin-Notes/HanLin-Notes.exe` 为程序目录里的启动文件。
+- `%TEMP%\HanLin-build\Notes\dist\HanLin-Notes\HanLin-Notes.exe` 为默认的便携程序启动文件。
 - `dist/HanLin-Notes-Setup-<版本>.exe` 为系列 Windows 安装包。
 
 测试：

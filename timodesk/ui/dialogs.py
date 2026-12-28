@@ -705,9 +705,14 @@ class SettingsDialog(FramelessDialog):
 
         if startup is not None:
             launch = group(general, "启动")
-            self.chk_start_with_windows = QCheckBox("登录 Windows 后自动打开寒淋笔记")
+            self.chk_start_with_windows = QCheckBox("登录 Windows 后自动启动寒淋笔记")
             self.chk_start_with_windows.setChecked(bool(settings.get("start_with_windows", True)))
             launch.addWidget(self.chk_start_with_windows)
+            self.chk_silent_startup = QCheckBox("静默启动到托盘")
+            self.chk_silent_startup.setChecked(bool(settings.get("silent_startup", True)))
+            self.chk_silent_startup.setEnabled(self.chk_start_with_windows.isChecked())
+            self.chk_start_with_windows.toggled.connect(self.chk_silent_startup.setEnabled)
+            launch.addWidget(self.chk_silent_startup)
 
         listing = group(general, "笔记列表")
         self.cmb_sort = ChoiceBox()
@@ -840,7 +845,8 @@ class SettingsDialog(FramelessDialog):
             return
         enabled = self.chk_start_with_windows.isChecked()
         values["start_with_windows"] = enabled
-        with self.startup.change(enabled):
+        values["silent_startup"] = self.chk_silent_startup.isChecked()
+        with self.startup.change(enabled, values["silent_startup"]):
             self.settings.update(values)
 
     def accept(self) -> None:

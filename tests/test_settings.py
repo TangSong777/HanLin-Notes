@@ -164,6 +164,17 @@ if sys.platform == "win32":
     try:
         boot = SettingsDialog(None, st, "light", "title", startup=startup)
         check("登录启动默认开启", boot.chk_start_with_windows.isChecked())
+        check("静默启动默认开启", boot.chk_silent_startup.isChecked())
+        boot.apply()
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, startup.KEY) as key:
+            check("默认登录命令带静默参数", winreg.QueryValueEx(key, startup.NAME)[0] == startup.command + " --silent")
+        boot.chk_start_with_windows.setChecked(False)
+        check("停用自启同时禁用静默选项", not boot.chk_silent_startup.isEnabled())
+        boot.apply()
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, startup.KEY) as key:
+            check("停用自启时移除静默启动项", winreg.QueryInfoKey(key)[1] == 0)
+        boot.chk_start_with_windows.setChecked(True)
+        boot.chk_silent_startup.setChecked(False)
         boot.apply()
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, startup.KEY) as key:
             check("保存启动项使用完整带引号的程序路径",
