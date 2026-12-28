@@ -16,7 +16,7 @@
 
 | | |
 | --- | --- |
-| 版本 | `1.5.0` |
+| 版本 | `1.5.1` |
 | 运行环境 | Windows 10 / 11 64 位 |
 | 发布产物 | `HanLinNotes-<版本>.exe`（Release 资产），本地构建输出 `HanLin-Notes-Setup-<版本>.exe` |
 | 许可证 | MIT |
@@ -47,7 +47,7 @@
 
 ## 快速开始
 
-1. 在 [Releases](../../releases/latest) 下载 `HanLinNotes-<版本>.exe`。
+1. 在 [Releases](../../releases/latest) 下载 `HanLinNotes-1.5.1.exe`。
 2. 双击安装包，选择安装位置并确认，完成页可选择打开应用。
 3. 双击 `HanLin-Notes.exe` 启动，直接新建第一条笔记即可。
 
@@ -146,8 +146,10 @@ Data/
 ### 托盘
 
 - 点窗口右上角的 **✕** 不会退出，而是收进系统托盘（右下角时间旁边）；
-- **单击托盘图标** 重新打开窗口；
-- **右键托盘图标**：打开 HanLin-Notes / 新建笔记 / 打开数据文件夹 / 退出。
+- **单击托盘图标** 或再次双击程序，重新打开已有窗口；
+- **右键托盘图标**：新建笔记、显示或隐藏窗口、打开设置、退出。
+
+默认登录 Windows 后静默启动到托盘。按 `Ctrl+,` 进入「常规 → 启动」，取消「静默启动到托盘」可在登录后直接显示窗口；取消「登录 Windows 后自动启动寒淋笔记」则不再自启。首次使用、整库解锁和数据异常仍可能需要操作。
 
 ## 已知限制
 
@@ -168,12 +170,12 @@ python run.py
 用 PyInstaller 和 Inno Setup 6.6 或更新版本构建程序目录与安装包：
 
 ```bat
-python tools/make-portable.py --dist <输出目录> --work <构建目录>
+python tools/make-portable.py --no-sync --dist <输出目录> --work <构建目录>
 ```
 
 默认将便携程序和构建中间文件放在系统临时目录的 `HanLin-build/Notes/dist/` 和 `HanLin-build/Notes/build/`，安装包仍写入仓库的 `dist/`。指定 `--dist` 时，便携程序和安装包都写入指定目录。运行 `tools/make-release.py <版本>` 前，请将自定义输出目录中的安装包复制回仓库的 `dist/`。
 
-打包完成后脚本会**自动把程序文件同步到桌面上的 `HanLin-Notes`**（路径从注册表的桌面位置读，`Data/` 一律不动），所以平时跑这一条命令，桌面上那份就是最新的。目标位置可用 `--desktop <目录>` 指定，`--no-sync` 则只打包不同步。
+上面的命令只打包，不改动日常使用目录。去掉 `--no-sync` 后，脚本会**自动更新桌面上的 `HanLin-Notes`**，保留 `Data/`。目标位置可用 `--desktop <目录>` 指定。
 
 产物：
 
@@ -207,7 +209,7 @@ tests/             测试与合成样例
 
 - 分支模型：`snapshot` 是日常工作分支，`master` 只接受 `git merge --ff-only snapshot`，发版时打 tag 并发布 Release。
 - 每次改动追加一条到 `PENDING-CHANGES.md`，发版时汇总进 `CHANGELOG.md`。
-- 当前版本 `1.5.0`，版本历史见 [CHANGELOG.md](CHANGELOG.md)。
+- 当前版本 `1.5.1`，版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 致谢与许可
 
