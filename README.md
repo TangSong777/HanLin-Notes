@@ -16,7 +16,7 @@
 
 | | |
 | --- | --- |
-| 版本 | `1.5.1` |
+| 版本 | `1.5.2` |
 | 运行环境 | Windows 10 / 11 64 位 |
 | 发布产物 | `HanLinNotes-<版本>.exe`（Release 资产），本地构建输出 `HanLin-Notes-Setup-<版本>.exe` |
 | 许可证 | MIT |
@@ -47,7 +47,7 @@
 
 ## 快速开始
 
-1. 在 [Releases](../../releases/latest) 下载 `HanLinNotes-1.5.1.exe`。
+1. 在 [Releases](../../releases/latest) 下载 `HanLinNotes-1.5.2.exe`。
 2. 双击安装包，选择安装位置并确认，完成页可选择打开应用。
 3. 双击 `HanLin-Notes.exe` 启动，直接新建第一条笔记即可。
 
@@ -209,7 +209,7 @@ tests/             测试与合成样例
 
 - 分支模型：`snapshot` 是日常工作分支，`master` 只接受 `git merge --ff-only snapshot`，发版时打 tag 并发布 Release。
 - 每组改动在隔离资料库验证，追加到 PENDING-CHANGES.md，精确暂存后提交并推送 snapshot，核对远端提交。正式发布时汇总进 CHANGELOG.md，从干净提交构建和验收，以注释标签固定发布点，回下载核验所有资产。后续修正通过新版本发布。
-- 当前版本 `1.5.1`，版本历史见 [CHANGELOG.md](CHANGELOG.md)。
+- 当前版本 `1.5.2`，版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 致谢与许可
 
