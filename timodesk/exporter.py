@@ -15,17 +15,15 @@ from urllib.parse import quote, unquote
 from PyQt5.QtCore import QLockFile
 
 from .store import Library, Note, TYPE_CODE, TYPE_LABELS, note_fingerprint, now_iso
-from .transfer import copy_attachment, digest_index, file_digest, rewrite_links, rewrite_note, stream_digest
+from .transfer import (
+    LOCAL_ATTACHMENT_LINK, LOCAL_IMAGE_LINK, copy_attachment, digest_index, file_digest,
+    link_name, rewrite_links, rewrite_note, stream_digest,
+)
 
 ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]')
 STATE_DIR = {"active": "active", "archived": "archived", "trash": "trash"}
 TYPE_FILE = {"note": "笔记", "article": "标题", "gallery": "图库", "link": "链接", "date": "日子", "account": "账号"}
 MARKDOWN_EXPORT_LOCK = ".hanlin-markdown-export.lock"
-LOCAL_ATTACHMENT_LINK = re.compile(
-    r"""\]\((?:<(?:\.\./)*attachments/(?P<angle>[^<>\r\n]+)>"""
-    r"""|(?:\.\./)*attachments/(?P<bare>(?:[^()<>\r\n]|\([^()\r\n]*\))+?))"""
-    r"""(?P<title>[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)"""
-)
 
 
 def short_id(s: str) -> str:
@@ -96,7 +94,7 @@ def _write_markdown(out: Path, text: str) -> None:
 
 def md_rel_to_export(text: str) -> str:
     """attachments/x → ../../../attachments/x（与官方导出的相对路径一致）。"""
-    return re.sub(r"!\[([^\]]*)\]\(attachments/([^)\s]+)\)", r"![\1](../../../attachments/\2)", text)
+    return rewrite_links(text, {}, "../../../")
 
 
 def note_markdown(n: Note, content: str) -> str:
@@ -111,7 +109,7 @@ def note_markdown(n: Note, content: str) -> str:
             lines.append(md_rel_to_export(n.description))
         return "\n".join(lines).rstrip() + "\n"
     if n.type == "link":
-        return f"# 链接\n\n[{n.url or ''}]({n.url or ''})\n\n{md_rel_to_export(content)}".rstrip() + "\n"
+        return f"# 链接\n\n[{n.url or ''}]({n.url or ''})\n\n{md_rel_to_export(content or n.description or '')}".rstrip() + "\n"
     if n.type == "date":
         d = n.date or {}
         t = "每年" if d.get("type") == 1 else "固定日期"
@@ -134,7 +132,7 @@ def _headings(text: str) -> list[dict]:
 
 
 def _md_images(text: str) -> list[str]:
-    return re.findall(r"!\[[^\]]*\]\((attachments/[^)\s]+)\)", text or "")
+    return ["attachments/" + link_name(m) for m in LOCAL_IMAGE_LINK.finditer(text or "")]
 
 
 def _links(text: str) -> list[str]:
@@ -443,16 +441,12 @@ def _md_body(n: Note, content: str) -> str:
         path = f"../attachments/{Path(rel).name}" if rel.startswith("attachments/") else rel
         return f"![]({path})"
 
-    def fix_refs(text: str) -> str:
-        """正文里的 attachments/ 是相对数据目录的，导出成文件后要往上退一级。"""
-        return re.sub(r"\]\(attachments/", "](../attachments/", text or "")
-
     if n.type == "article":
         head = f"# {n.title}" if n.title else ""
         text = content or ""
         if head and text.lstrip().startswith(f"# {n.title}"):
             head = ""
-        return (head + "\n\n" if head else "") + fix_refs(text)
+        return (head + "\n\n" if head else "") + text
     if n.type == "gallery":
         parts = [img(r) for r in n.images]
         if n.description:
@@ -479,7 +473,7 @@ def _md_body(n: Note, content: str) -> str:
         head = f"# {n.title}" if n.title else ""
         line = f"- 日期：{when}（{lunar}{repeat}）" if when else ""
         return "\n\n".join(x for x in (head, line, n.description or "") if x)
-    return fix_refs(content)
+    return content or ""
 
 
 def export_markdown_tree(lib: Library, out: str | Path, progress=None) -> dict:
@@ -542,12 +536,17 @@ def _export_markdown_tree(lib: Library, out: Path, progress, created) -> dict:
             "---\n\n"
         )
         # 先把图片搬过去（同名不同内容会加后缀），再把正文里的引用换成实际文件名
-        for rel in re.findall(r"\]\(\.\./attachments/([^)\s]+)\)", body):
+        for match in LOCAL_ATTACHMENT_LINK.finditer(body):
+            rel = link_name(match, source_aliases)
+            if rel in (".", "..") or ILLEGAL.search(rel) or "\0" in rel:
+                raise ValueError("无效的本地附件名称")
             if rel in aliases:
                 continue
-            src = lib.attachment_abspath(rel)
-            if not src or not src.exists():
-                aliases[rel] = Path(rel).name
+            src = lib.attachment_path(rel)
+            if not src.is_file() or src.is_symlink():
+                if (att_dir / rel).exists() or (att_dir / rel).is_symlink():
+                    raise OSError(f"原笔记缺少「{rel}」，导出文件夹里已有同名文件。请选择其他导出位置。")
+                aliases[rel] = rel
                 counts["missing"] += 1
                 continue
             canonical, added = copy_attachment(src, att_dir, existing_attachments)

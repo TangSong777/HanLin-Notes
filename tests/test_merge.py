@@ -1,4 +1,5 @@
 """云同步的三方合并：只本机改、只云端改、两边都改、删除让步、附件并集。"""
+import json
 import shutil
 import sys
 from datetime import datetime, timedelta, timezone
@@ -214,6 +215,62 @@ check("合并结果已写盘", len(reloaded.notes) == len(local.notes)
 topic, notes, local, remote, local_dir, remote_dir = fresh("t16")
 report = merge_into(local, remote_dir, ROOT / "t16" / "base")
 check("两边一致 → 无改动", report.changed is False and report.summary() == "两边内容一致")
+
+
+# 同名附件来自两份资料库。重试应稳定复用第一次分配的文件名。
+topic, notes, local, remote, local_dir, remote_dir = fresh("same-file")
+local.attachment_path("figure.png").write_bytes(b"local")
+remote.attachment_path("figure.png").write_bytes(b"remote")
+local.set_content(notes[0].id, "![](attachments/figure.png)")
+local.save()
+other = remote.add_note(topic.id, "note", "cloud")
+other.images = ["attachments/figure.png"]
+other.description = "![d](attachments/figure.png)"
+remote.set_content(other.id, "![c](../attachments/figure.png)")
+record = {"content": "![past](attachments/figure.png)", "fields": {"images": other.images}}
+past = Path("history") / other.id / "20261229.json"
+(remote_dir / past).parent.mkdir(parents=True, exist_ok=True)
+(remote_dir / past).write_text(json.dumps(record), encoding="utf-8")
+remote.save()
+merge_into(local, remote_dir, ROOT / "same-file" / "base")
+local = Library(local_dir).load()
+link = "attachments/figure-2.png"
+check("本机引用保留", local.content(notes[0].id) == "![](attachments/figure.png)"
+      and local.attachment_path("figure.png").read_bytes() == b"local")
+check("远端正文跟随另存名", local.content(other.id) == f"![c](../{link})"
+      and local.attachment_path("figure-2.png").read_bytes() == b"remote")
+check("图片和描述跟随另存名", local.notes[other.id].images == [link]
+      and local.notes[other.id].description == f"![d]({link})")
+saved = json.loads((local_dir / past).read_text(encoding="utf-8"))
+check("远端历史快照也保留正确引用", saved["content"] == f"![past]({link})"
+      and saved["fields"]["images"] == [link])
+again = merge_into(local, remote_dir, ROOT / "same-file" / "base")
+check("重复合并复用映射", again.attachments_added == 0 and again.conflicts == 0
+      and len(list(local.attachments_dir.iterdir())) == 2)
+
+# 另存名不能抢占云端已有的另一个附件，旧历史必须保存本机字段。
+topic, notes, local, remote, local_dir, remote_dir = fresh("reserved")
+nid = notes[0].id
+local.attachment_path("a.png").write_bytes(b"local")
+remote.attachment_path("a.png").write_bytes(b"cloud")
+remote.attachment_path("a-2.png").write_bytes(b"reserved")
+local.notes[nid].images = ["attachments/a.png"]
+local.set_content(nid, "本地 ![](attachments/a.png)")
+remote.notes[nid].images = ["attachments/a.png", "attachments/a-2.png"]
+remote.set_content(nid, '远端 ![](<../attachments/A.png> "标题") ![](attachments/a-2.png)')
+remote.notes[nid].updated_at = iso(60)
+remote.save()
+report = merge_into(local, remote_dir, ROOT / "reserved" / "base")
+check("重名另存避开已有附件", local.attachment_path("a-3.png").read_bytes() == b"cloud"
+      and local.attachment_path("a-2.png").read_bytes() == b"reserved"
+      and local.notes[nid].images == ["attachments/a-3.png", "attachments/a-2.png"])
+check("保留标题和前缀", local.content(nid) == '远端 ![](<../attachments/a-3.png> "标题") ![](attachments/a-2.png)')
+check("冲突副本仍指向本机文件", report.conflicts == 1 and any(
+    note.images == ["attachments/a.png"] and local.content(note.id) == "本地 ![](attachments/a.png)"
+    for note in local.notes.values() if "冲突" in (note.title or "")))
+check("本机历史使用覆盖前的附件字段", any(
+    record["content"] == "本地 ![](attachments/a.png)" and record["fields"]["images"] == ["attachments/a.png"]
+    for version in local.history.versions(nid) if (record := local.history.read(nid, version.stamp))))
 
 print(f"\n{ok}/{total} PASS")
 shutil.rmtree(ROOT, ignore_errors=True)

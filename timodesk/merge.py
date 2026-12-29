@@ -22,11 +22,13 @@ from __future__ import annotations
 import json
 import shutil
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from itertools import count
 from pathlib import Path
 
 from .store import Library, Note, Topic, now_iso, parse_iso
+from .transfer import file_digest, mapped_name, rewrite_links
 
 CONFLICT_MARK = "（冲突"
 
@@ -128,12 +130,13 @@ def _new_id() -> str:
     return str(uuid.uuid4())
 
 
-def _read_note(root, note_id: str) -> str:
+def _read_note(root, note_id: str) -> tuple[str, str]:
     path = Path(root) / "notes" / f"{note_id}.md"
     try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return "", ""
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"), sha256(raw).hexdigest()
 
 
 def _copy_note(note: Note, *, stamp: str, topic_id: str, preview: str = "") -> Note:
@@ -170,30 +173,84 @@ def _ensure_topic(lib: Library, topic_id: str | None) -> str:
     return lib.inbox_topic_id()
 
 
-def _union_dir(src: Path, dst: Path, *, attr: str, report: MergeReport) -> None:
-    """把 src 下的文件并进 dst；同名不同内容时另存一份（附件/历史用）。"""
-    if not src.is_dir():
-        return
-    for item in sorted(src.rglob("*")):
-        if not item.is_file():
-            continue
-        target = dst / item.relative_to(src)
+class _AttachmentNames:
+    """Map remote references only. Keep Markdown prefixes and URL escaping intact."""
+
+    def __init__(self, names: dict[str, str]):
+        self.names = {name.casefold(): value for name, value in names.items()}
+
+    def path(self, name: str) -> str:
+        if not name.startswith("attachments/"):
+            return name
+        return "attachments/" + mapped_name(name[12:], self.names, folded=True)
+
+    def text(self, text: str) -> str:
+        if not self.names or not text:
+            return text
+
+        return rewrite_links(text, self.names, prefix=None, folded=True)
+
+    def history(self, data: bytes) -> bytes:
+        if not self.names:
+            return data
+        try:
+            record = json.loads(data)
+        except (ValueError, UnicodeError):
+            return data
+        if not isinstance(record, dict):
+            return data
+        fields = record.get("fields")
+        changed = False
+        for target, key in ((record, "content"), (fields, "description")):
+            if isinstance(target, dict) and isinstance(target.get(key), str):
+                updated = self.text(target[key])
+                changed |= updated != target[key]
+                target[key] = updated
+        if isinstance(fields, dict) and isinstance(fields.get("images"), list):
+            images = [self.path(x) if isinstance(x, str) else x for x in fields["images"]]
+            changed |= images != fields["images"]
+            fields["images"] = images
+        if not changed:
+            return data
+        return json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _union_dir(src: Path, dst: Path, report: MergeReport,
+               history_names: _AttachmentNames | None = None) -> dict[str, str]:
+    """Reserve original names first, then reuse or allocate a collision suffix."""
+    renamed = {}
+    files = sorted(p.relative_to(src) for p in src.rglob("*") if p.is_file())
+    reserved = {p.as_posix().casefold() for p in files}
+    for rel in files:
+        item = src / rel
+        target = dst / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists():
+        data = None
+        if history_names is not None and history_names.names and item.suffix == ".json":
+            data = history_names.history(item.read_bytes())
+        if target.exists():
+            digest = sha256(data).hexdigest() if data is not None else file_digest(item)
+            if file_digest(target) == digest:
+                continue
+            for number in count(2):
+                candidate = rel.with_name(f"{rel.stem}-{number}{rel.suffix}")
+                if candidate.as_posix().casefold() in reserved:
+                    continue
+                target = dst / candidate
+                if not target.exists() or file_digest(target) == digest:
+                    renamed[rel.as_posix()] = candidate.as_posix()
+                    break
+            if target.exists():
+                continue
+        if data is None:
             shutil.copy2(item, target)
-            setattr(report, attr, getattr(report, attr) + 1)
-            continue
-        if target.stat().st_size == item.stat().st_size and target.read_bytes() == item.read_bytes():
-            continue
-        stem, suffix = target.stem, target.suffix
-        for n in range(2, 100):
-            candidate = target.with_name(f"{stem}-{n}{suffix}")
-            if not candidate.exists():
-                shutil.copy2(item, candidate)
-                setattr(report, attr, getattr(report, attr) + 1)
-                break
-            if candidate.read_bytes() == item.read_bytes():
-                break
+        else:
+            target.write_bytes(data)
+        if history_names is None:
+            report.attachments_added += 1
+        else:
+            report.history_added += 1
+    return renamed
 
 
 def merge_into(
@@ -260,17 +317,26 @@ def merge_into(
                 report.topics_removed += 1
 
     # ---- 笔记 ----
+    names = _AttachmentNames(_union_dir(remote.attachments_dir, local.attachments_dir, report))
     doomed: list[str] = []
     for nid, rn in remote.notes.items():
+        remote_text, remote_hash = _read_note(remote_root, nid)
+        if names.names:
+            rn = replace(rn, images=[names.path(x) for x in rn.images or ()],
+                         description=names.text(rn.description))
+            mapped = names.text(remote_text)
+            if mapped != remote_text:
+                remote_text = mapped
+                remote_hash = sha256(mapped.encode("utf-8")).hexdigest()
         ln = local.notes.get(nid)
         if ln is None:
             local.notes[nid] = rn
-            local.set_content(nid, _read_note(remote_root, nid))
+            local.set_content(nid, remote_text)
             report.note_added += 1
             continue
 
         ls = signature(ln, content_sha(local.root, nid))
-        rs = signature(rn, content_sha(remote_root, nid))
+        rs = signature(rn, remote_hash)
         if ls == rs:
             continue
 
@@ -278,9 +344,9 @@ def merge_into(
         bs = signature(bn, content_sha(base.root, nid)) if bn is not None else None
 
         if bs is not None and ls == bs:
-            # 本机没动过 → 采用云端
+            # set_content 会使用当前字段保存旧正文的历史快照。
+            local.set_content(nid, remote_text)
             local.notes[nid] = rn
-            local.set_content(nid, _read_note(remote_root, nid))
             report.note_updated += 1
             continue
         if bs is not None and rs == bs:
@@ -290,15 +356,14 @@ def merge_into(
 
         # 两边都改过（或没有基准）：较新的留在原 id，较旧的一版存副本
         local_text = local.content(nid)          # 先取下来，下面可能覆盖
-        remote_text = _read_note(remote_root, nid)
         local_is_newer = parse_iso(ln.updated_at) >= parse_iso(rn.updated_at)
         if local_is_newer:
             loser, loser_text = rn, remote_text
             report.note_kept += 1
         else:
             loser, loser_text = ln, local_text
-            local.notes[nid] = rn
             local.set_content(nid, remote_text)
+            local.notes[nid] = rn
             report.note_updated += 1
 
         copy = _copy_note(loser, stamp=loser.updated_at or stamp,
@@ -338,9 +403,7 @@ def merge_into(
         if note.topic_id not in local.topics or local.topics[note.topic_id].state == "trash":
             note.topic_id = _ensure_topic(local, None)
 
-    # ---- 附件与历史 ----
-    _union_dir(remote.attachments_dir, local.attachments_dir, attr="attachments_added", report=report)
-    _union_dir(remote_root / "history", local.root / "history", attr="history_added", report=report)
+    _union_dir(remote_root / "history", local.root / "history", report, names)
 
     local.save()
     return report

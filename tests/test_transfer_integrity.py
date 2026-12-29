@@ -181,4 +181,34 @@ with TemporaryDirectory() as temp:
             raise AssertionError("injected export failure did not occur")
     assert files(out.parent) == rollback
 
+with TemporaryDirectory() as temp:
+    root = Path(temp)
+    source = Library(root / "source").load()
+    topic = source.add_topic("转移")
+    for name in ("a.png", "图 (正面).png"):
+        source.attachment_path(name).write_bytes(b"incoming")
+    content = ('![图](<attachments/图 (正面).png> "标题")\n'
+               '[附件](attachments/%E5%9B%BE%20%28%E6%AD%A3%E9%9D%A2%29.png)')
+    source.add_note(topic.id, "note", content, "溯源")
+    source.save()
+    archive, counts = export_zip(source, root / "transfer.zip")
+    assert counts["attachments"] == 1
+    target = Library(root / "target").load()
+    target.attachment_path("a.png").write_bytes(b"previous")
+    result = import_export(archive, target, mode="merge")
+    added = next(iter(target.notes.values()))
+    text = target.content(added.id)
+    assert text.count("attachments/a-2.png") == 2 and '"标题"' in text, text
+    assert not result.missing_attachments
+    assert target.attachment_path("a-2.png").read_bytes() == b"incoming"
+    assert target.attachment_path("a.png").read_bytes() == b"previous"
+    assert import_export(archive, target, mode="merge").notes == 0
+    out = root / "tree"
+    (out / "attachments").mkdir(parents=True)
+    (out / "attachments" / "a.png").write_bytes(b"previous")
+    export_markdown_tree(source, out)
+    exported = next(out.glob("*/*.md")).read_text("utf-8")
+    assert exported.count("../attachments/a-2.png") == 2, exported
+    assert (out / "attachments" / "a-2.png").read_bytes() == b"incoming"
+
 print("PASS 附件按内容去重、同名冲突、重复导出、受管路径、损坏包与提交失败回滚")

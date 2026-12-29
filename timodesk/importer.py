@@ -14,9 +14,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .store import Library, Note, Topic, TYPE_CODE, now_iso
-from .transfer import ATTACHMENT_LINK, copy_attachment, digest_index, file_digest, rewrite_links, rewrite_note
-
-IMG_RE = re.compile(r"!\[([^\]]*)\]\((?:\.\./)+attachments/([^)\s]+)\)")
+from .transfer import (
+    LOCAL_ATTACHMENT_LINK, LOCAL_IMAGE_LINK, copy_attachment, digest_index, file_digest,
+    link_name, rewrite_links, rewrite_note,
+)
 
 
 @dataclass
@@ -315,8 +316,8 @@ def _prepare_import(src, lib, progress, mode, dedupe) -> ImportReport:
         def rewrite_md(text: str) -> str:
             """把 md 里的 ../../../attachments/x 改成 attachments/x。"""
             new = rewrite_links(text, aliases)
-            for match in ATTACHMENT_LINK.finditer(new):
-                name = match[2]
+            for match in LOCAL_ATTACHMENT_LINK.finditer(new):
+                name = link_name(match, attachment_digests.by_digest.values())
                 if len(_safe_relative(name).parts) != 1:
                     raise ValueError("笔记包含无效的附件路径")
                 if not lib.attachment_path(name).exists():
@@ -373,8 +374,11 @@ def _prepare_import(src, lib, progress, mode, dedupe) -> ImportReport:
                         images.append(f"attachments/{aliases.get(u[12:], u[12:])}" if u.startswith("attachments/") else u)
                 description = _norm_newlines(raw.get("content") or "")
                 # 可读 md 里的图片引用也一并收集（兜底）
-                for m in IMG_RE.finditer(md_text):
-                    rel = f"attachments/{aliases.get(m.group(2), m.group(2))}"
+                for m in LOCAL_IMAGE_LINK.finditer(md_text):
+                    name = link_name(m, aliases)
+                    if len(_safe_relative(name).parts) != 1:
+                        raise ValueError("笔记包含无效的附件路径")
+                    rel = f"attachments/{aliases.get(name, name)}"
                     if rel not in images:
                         images.append(rel)
                 content = ""

@@ -6,8 +6,14 @@ import re
 import shutil
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import quote, unquote
 
-ATTACHMENT_LINK = re.compile(r"(\]\()(?:\.\./)*attachments/([^)\s]+)(\))")
+LOCAL_ATTACHMENT_LINK = re.compile(
+    r"""\]\((?:<(?:\.\./)*attachments/(?P<angle>[^<>\r\n]+)>"""
+    r"""|(?:\.\./)*attachments/(?P<bare>(?:[^()<>\r\n]|\([^()\r\n]*\))+?))"""
+    r"""(?P<title>[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)"""
+)
+LOCAL_IMAGE_LINK = re.compile(r"!\[[^\]\r\n]*" + LOCAL_ATTACHMENT_LINK.pattern)
 
 
 def file_digest(path: Path) -> str:
@@ -64,10 +70,36 @@ def copy_attachment(source: Path, target: Path, index: AttachmentIndex) -> tuple
     return name, True
 
 
-def rewrite_links(text: str, aliases: dict[str, str], prefix: str = "") -> str:
-    return ATTACHMENT_LINK.sub(
-        lambda match: f"]({prefix}attachments/{aliases.get(match[2], match[2])})", text
-    )
+def link_name(match: re.Match, known_names=()) -> str:
+    name = match["angle"] or match["bare"]
+    return name if "%" not in name or name in known_names else unquote(name)
+
+
+def mapped_name(name: str, aliases: dict[str, str], *, folded: bool = False) -> str:
+    """Prefer a literal filename before trying its URL-decoded spelling."""
+    key = name.casefold() if folded else name
+    if key in aliases:
+        return aliases[key]
+    decoded = unquote(name)
+    target = aliases.get(decoded.casefold() if folded else decoded)
+    return quote(target, safe="/") if target is not None else name
+
+
+def rewrite_links(text: str, aliases: dict[str, str], prefix: str | None = "",
+                  *, folded: bool = False) -> str:
+    """Keep Markdown titles, angle brackets and, for sync, the original relative prefix."""
+    def remap(match: re.Match) -> str:
+        field = "angle" if match["angle"] else "bare"
+        left, right = match.span(field)
+        name = mapped_name(match[field], aliases, folded=folded)
+        before = text[match.start():left]
+        if prefix is not None:
+            before = "](" + ("<" if match["angle"] else "") + prefix + "attachments/"
+        if field == "bare" and name != match[field] and any(c.isspace() for c in name):
+            name = quote(name, safe="/")
+        return before + name + text[right:match.end()]
+
+    return LOCAL_ATTACHMENT_LINK.sub(remap, text)
 
 
 def rewrite_note(note, aliases: dict[str, str]):
