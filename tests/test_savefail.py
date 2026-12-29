@@ -84,6 +84,32 @@ check("恢复写盘后将原草稿保存到原笔记", w.save_now()
       and lib.content(other.id) == "第二条笔记")
 w._open_grid_note(w.note_list.item(next_row))
 check("自动保存恢复后可正常切换", w.editor.note is other)
+
+original = "A\u00a0B\r\n第二行\r\n"
+article = lib.add_note(t.id, "article", content=original, title="原标题")
+w.editor.set_note(article)
+path = lib.note_path(article.id)
+with patch.object(lib, "set_content", wraps=lib.set_content) as write_body:
+    w.editor.title_edit.setText("只改标题")
+    check("仅改标题保留原始正文和历史", w.save_now() and not write_body.called
+          and path.read_bytes() == original.encode() and lib.history.count(article.id) == 0
+          and Library(ROOT).load().notes[article.id].title == "只改标题")
+
+    w.editor.edit.setPlainText("待保存内容")
+    w.editor.title_edit.setText("同时改标题")
+    with patch.object(lib, "save", side_effect=OSError("index busy")):
+        check("索引占用时保留未保存状态", not w.save_now() and w.editor.save_state.text() == "未保存")
+    w.editor.title_edit.setText("重试标题")
+    check("重试只补写索引", w.save_now() and write_body.call_count == 1
+          and path.read_bytes() == "待保存内容".encode()
+          and Library(ROOT).load().notes[article.id].title == "重试标题")
+
+    w.editor.edit.clear()
+    with patch.object(lib, "set_content", side_effect=OSError("body busy")):
+        check("清空正文写入失败", not w.save_now())
+    w.editor.title_edit.setText("清空后改标题")
+    check("元数据编辑保留待重试的空正文", w.save_now() and write_body.call_count == 2
+          and path.read_bytes() == b"" and Library(ROOT).load().notes[article.id].title == "清空后改标题")
 w.close()
 print(f"\ntotal: {ok} / {ok + fail}")
 sys.exit(0 if fail == 0 else 1)

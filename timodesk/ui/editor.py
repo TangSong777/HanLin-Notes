@@ -363,7 +363,7 @@ class ImageViewer(QDialog):
 
 
 class NoteEditor(QWidget):
-    contentChanged = pyqtSignal(str, str, str)  # note_id, content, title
+    contentChanged = pyqtSignal(str, object, str)  # note_id, changed body (None for metadata), title
     metaChanged = pyqtSignal()
     requestNewNote = pyqtSignal()
     actionsRequested = pyqtSignal()
@@ -1220,24 +1220,26 @@ class NoteEditor(QWidget):
         self.time_label.setText(f"创建 {human_time(n.created_at)}   更新 {human_time(n.updated_at)}")
 
     # ================= 编辑事件 =================
-    def _emit(self, *, update_labels=False):
+    def _emit(self, *, body_changed=False):
         if self._loading or not self.note or self._readonly:
             return
         self._dirty = True
         self.save_state.setText("编辑中…")
-        content = self.current_content()
-        if update_labels:
+        # Reading a Qt document also normalizes line endings and nonbreaking spaces.
+        # A title or account edit must not round-trip the Markdown through Qt.
+        content = self.current_content() if body_changed else None
+        if body_changed:
             self._update_meta_labels(content)
         self.contentChanged.emit(self.note.id, content, self.note.title or "")
 
     def _on_text_changed(self):
-        self._emit(update_labels=True)
+        self._emit(body_changed=True)
         self._preview_stale = True
         if self.preview.isVisible():
             self._preview_timer.start()
 
     def _on_desc_changed(self):
-        self._emit(update_labels=True)
+        self._emit(body_changed=True)
 
     def _on_title_changed(self, text: str):
         if self._loading or not self.note:

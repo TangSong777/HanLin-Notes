@@ -1650,7 +1650,10 @@ class MainWindow(QMainWindow):
         self._reload_notes(select_id=note.id, animate=True)
         self._open_document()
 
-    def _on_content_changed(self, note_id: str, content: str, title: str):
+    def _on_content_changed(self, note_id: str, content: str | None, title: str):
+        # A later metadata edit must keep a pending body, including an intentional clear.
+        if content is None and self._pending_save and self._pending_save[0] == note_id:
+            content = self._pending_save[1]
         self._pending_save = (note_id, content, title)
         self._save_timer.start()
 
@@ -1667,7 +1670,10 @@ class MainWindow(QMainWindow):
             self._pending_save = None
             return True
         try:
-            self.lib.set_content(note_id, content)
+            if content is not None:
+                self.lib.set_content(note_id, content)
+                # If the index write fails, retry only the remaining metadata.
+                self._pending_save = (note_id, None, title)
             if self.editor.note and self.editor.note.id == note_id:
                 self.editor.flush_note()
             if note.type == "article" and title is not None:
