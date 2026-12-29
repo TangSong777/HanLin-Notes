@@ -81,6 +81,9 @@ def wait_for_window(pid: int, timeout: float = 2.0) -> bool:
     enum_proc = ctypes.WINFUNCTYPE(win.BOOL, win.HWND, win.LPARAM)
     found = False
     title = ctypes.create_unicode_buffer(32)
+    monitor = user.MonitorFromRect
+    monitor.argtypes = [ctypes.POINTER(win.RECT), win.DWORD]
+    monitor.restype = win.HANDLE
 
     @enum_proc
     def inspect(hwnd, _):
@@ -91,8 +94,12 @@ def wait_for_window(pid: int, timeout: float = 2.0) -> bool:
             user.GetWindowTextW(ctypes.c_void_p(hwnd), title, len(title))
             # The owner can still be waiting at a startup dialog.
             if title.value in {"寒淋笔记", "欢迎使用寒淋笔记", "寒淋笔记 · 解锁数据"}:
-                found = True
-                return False
+                rect = win.RECT()
+                if (user.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect))
+                        and rect.right > rect.left and rect.bottom > rect.top
+                        and monitor(ctypes.byref(rect), 0)):
+                    found = True
+                    return False
         return True
 
     deadline = time.monotonic() + timeout

@@ -46,6 +46,9 @@ def main():
         welcome.show()
         app.processEvents()
         check("主窗口尚未创建时可识别欢迎页", wait_for_window(os.getpid(), 0.1))
+        welcome.move(-100000, -100000)
+        app.processEvents()
+        check("屏幕外窗口不算唤回成功", not wait_for_window(os.getpid(), 0))
         welcome.hide()
         check("隐藏窗口不算唤回成功", not wait_for_window(os.getpid(), 0))
 

@@ -11,3 +11,9 @@
 - **文件**  timodesk 下的 merge.py、transfer.py、exporter.py、importer.py，tests 下的 test_merge.py、test_transfer_integrity.py。
 - **验证**  合成库复现错链和覆盖前快照字段异常。合并 42/42，带标题及编码链接的 ZIP 往返、Markdown 目录导出和失败回滚通过。
 - **影响**  更新后在后续合并和转移时生效，已有资料无需迁移。
+
+## 2026-12-29 — 窗口唤回的屏幕范围检查
+- **类型与内容**  修复窗口完全位于屏幕外时仍判定唤回成功的问题。
+- **文件**  timodesk/activation.py、tests/test_ui.py。
+- **验证**  Windows UI 29/29。合成库静默双启动、手动唤回、退出、欢迎和解锁窗口检查通过。
+- **影响**  更新并重启笔记后生效。
