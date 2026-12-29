@@ -173,9 +173,9 @@ python run.py
 python tools/make-portable.py --no-sync --dist <输出目录> --work <构建目录>
 ```
 
-默认将便携程序和构建中间文件放在系统临时目录的 `HanLin-build/Notes/dist/` 和 `HanLin-build/Notes/build/`，安装包仍写入仓库的 `dist/`。指定 `--dist` 时，便携程序和安装包都写入指定目录。运行 `tools/make-release.py <版本>` 前，请将自定义输出目录中的安装包复制回仓库的 `dist/`。
+默认将便携程序和构建中间文件放在系统临时目录的 `HanLin-build/Notes/dist/` 和 `HanLin-build/Notes/build/`，安装包仍写入仓库的 `dist/`。指定 `--dist` 时，便携程序和安装包都写入指定目录。运行 `tools/make-release.py <版本>` 前，请将自定义输出目录中的安装包及同名 .json 构建清单复制回干净归档的 `dist/`。
 
-上面的命令只打包，不改动日常使用目录。去掉 `--no-sync` 后，脚本会**自动更新桌面上的 `HanLin-Notes`**，保留 `Data/`。目标位置可用 `--desktop <目录>` 指定。
+打包默认只生成构建产物。构建子进程从选定的 Python 环境和 Windows 系统目录解析原生依赖，避免混入其他软件附带的图像库。显式传入 --sync 更新桌面程序，或使用 --desktop 指定独立目标。--skip-main 复用前会核对源码和程序清单。更新覆盖 EXE、完整 _internal 与 LICENSE.txt，保留 Data。
 
 产物：
 
@@ -208,7 +208,7 @@ tests/             测试与合成样例
 ## 版本与发布
 
 - 分支模型：`snapshot` 是日常工作分支，`master` 只接受 `git merge --ff-only snapshot`，发版时打 tag 并发布 Release。
-- 每次改动追加一条到 `PENDING-CHANGES.md`，发版时汇总进 `CHANGELOG.md`。
+- 每组改动在隔离资料库验证，追加到 PENDING-CHANGES.md，精确暂存后提交并推送 snapshot，核对远端提交。正式发布时汇总进 CHANGELOG.md，从干净提交构建和验收，以注释标签固定发布点，回下载核验所有资产。后续修正通过新版本发布。
 - 当前版本 `1.5.1`，版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 致谢与许可

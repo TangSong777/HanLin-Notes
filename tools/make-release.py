@@ -3,7 +3,7 @@
 用法：
     python tools/make-release.py 0.2.0
 
-前置：先跑 `python tools/make-portable.py` 打出 `dist/HanLin-Notes-Setup-<版本>.exe`。
+前置：先跑 `python tools/make-portable.py --no-sync` 打出 `dist/HanLin-Notes-Setup-<版本>.exe`。
 
 产物（dist/release/<版本>/）：
     HanLinNotes-<版本>.exe   ← 资产名用 ASCII，避免 GitHub 把中文替换成点
@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import runpy
 import shutil
 import sys
 from pathlib import Path
@@ -50,15 +52,22 @@ def main() -> int:
         print(f"找不到安装包：{source}\n先运行 python tools/make-portable.py")
         return 1
 
+    record = json.loads(source.with_suffix(".json").read_text("utf-8"))
+    portable = runpy.run_path(str(ROOT / "tools" / "make-portable.py"))
+    if record["sha256"] != sha256(source) or record["sources"] != portable["source_files"]():
+        raise SystemExit("安装器与当前源码或构建记录不符，请重新打包。")
     out_dir = ROOT / "dist" / "release" / version
     out_dir.mkdir(parents=True, exist_ok=True)
     asset = asset_name(version)
     target = out_dir / asset
-    if target.exists():
-        target.unlink()
-    shutil.copy2(source, target)
+    if target.exists() and sha256(target) != record["sha256"]:
+        raise SystemExit("发行目录已有同名不同内容的资产，请使用独立发行目录。")
+    if not target.exists():
+        shutil.copy2(source, target)
 
     digest = sha256(target)
+    if digest != record["sha256"]:
+        raise SystemExit("发行副本校验失败，请检查源文件和目标目录。")
     (out_dir / "SHA256SUMS.txt").write_text(
         f"{digest}  {asset}\n", encoding="utf-8", newline="\n"
     )

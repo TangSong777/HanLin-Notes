@@ -1,16 +1,9 @@
-"""构建可独立运行的程序目录，以及 HanLin 系列 Windows 安装包。
-
-用法：
-    python tools/make-portable.py            # 全部重打，并同步到桌面上的日常使用目录
-    python tools/make-portable.py --skip-main  # 复用上一次构建的程序目录
-    python tools/make-portable.py --no-sync    # 只打包，不覆盖日常使用目录
-
-打完会自动把程序文件覆盖到「桌面/HanLin-Notes」（用户数据 Data/ 保持不动），
-所以平时只要跑这一条命令，桌面上的那份就是最新的。
-"""
+"""构建独立程序和安装包。默认只构建，显式 --sync 或 --desktop 才部署。"""
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import shutil
 import stat
@@ -56,15 +49,20 @@ def version() -> str:
     return ns.get("__version__", "0.0.0")
 
 
-def pyinstaller(*args: str) -> None:
+def pyinstaller(work: Path, *args: str) -> None:
     env = dict(os.environ)
-    user_site = Path(os.environ.get("APPDATA", "")) / "Python" / "Python312" / "site-packages"
-    if user_site.exists():
-        env["PYTHONPATH"] = str(user_site) + (
-            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
-        )
+    env["PYINSTALLER_CONFIG_DIR"] = str(work / "cache")
+    # PyInstaller also searches PATH for transitive DLLs. Keep other tools'
+    # bundled image codecs out of this interpreter's Qt dependency graph.
+    if sys.platform == "win32":
+        windows = Path(os.environ["SystemRoot"])
+        search = []
+        for root in dict.fromkeys((Path(sys.prefix), Path(sys.base_prefix))):
+            search.extend((root, root / "DLLs", root / "Library" / "bin", root / "Scripts"))
+        search.extend((windows / "System32", windows))
+        env["PATH"] = os.pathsep.join(str(path) for path in search if path.is_dir())
     env["PYTHONIOENCODING"] = "utf-8"
-    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", *args]
+    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", *args]
     print("  $", " ".join(cmd))
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
 
@@ -74,7 +72,7 @@ def build_main(dist: Path, work: Path, app_dir: Path) -> None:
     if app_dir.exists():
         # PyInstaller replaces the named output directory.
         if app_dir.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or any(
-            item.name not in {"HanLin-Notes.exe", "_internal"} for item in app_dir.iterdir()
+            item.name not in {"HanLin-Notes.exe", "_internal", "LICENSE.txt"} for item in app_dir.iterdir()
         ):
             raise SystemExit(f"输出目录含已有数据，请用 --dist 指定独立的构建目录：{app_dir}")
     args = [
@@ -90,10 +88,11 @@ def build_main(dist: Path, work: Path, app_dir: Path) -> None:
     for m in EXCLUDES:
         args += ["--exclude-module", m]
     args.append(str(ROOT / "run.py"))
-    pyinstaller(*args)
+    pyinstaller(work, *args)
     if not (app_dir / "HanLin-Notes.exe").is_file():
         raise SystemExit("主程序没有打出来：" + str(app_dir))
     prune(app_dir)
+    shutil.copy2(ROOT / "LICENSE", app_dir / "LICENSE.txt")
 
 
 def prune(app_dir: Path) -> None:
@@ -163,31 +162,85 @@ def desktop_dir() -> Path:
     return Path.home() / "Desktop"
 
 
-def sync_install(src: Path, dst: Path) -> tuple[int, str]:
-    """把构建好的程序目录覆盖到日常使用的位置，保留用户数据（Data/）。
+PARTS = ("HanLin-Notes.exe", "_internal", "LICENSE.txt")
 
-    返回（复制的文件数, 说明）。程序正在运行时 exe 会被占用，这里只提示、不中断。
-    """
-    copied = 0
+
+def file_hash(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def hashes(root: Path, paths) -> dict[str, str]:
+    result = {}
+    for item in paths:
+        if item.is_symlink() or item.is_junction():
+            raise ValueError(f"程序目录含链接：{item}")
+        if item.is_file():
+            result[item.relative_to(root).as_posix()] = file_hash(item)
+    return result
+
+
+def program_files(root: Path) -> dict[str, str]:
+    paths = [root / part for part in PARTS]
+    if not paths[0].is_file() or not paths[1].is_dir() or not paths[2].is_file():
+        raise ValueError("程序目录不完整")
+    result = hashes(root, paths + list(paths[1].rglob("*")))
+    if len(result) <= 2:
+        raise ValueError("缺少运行依赖")
+    return result
+
+
+def source_files() -> dict[str, str]:
+    paths = [ROOT / "run.py", ROOT / "LICENSE", ICON, Path(__file__).resolve()]
+    paths.append(ROOT / "installer" / "HanLin-Notes.iss")
+    paths.extend((ROOT / "installer" / "Brand").rglob("*"))
+    inputs = hashes(ROOT, paths + list((ROOT / "timodesk").rglob("*.py")))
+    inputs["python"] = sys.version
+    inputs["interpreter"] = file_hash(Path(sys.executable))
+    from importlib.metadata import version as distribution_version
+    for package in ("pyinstaller", "pyinstaller-hooks-contrib", "PyQt5"):
+        inputs[package] = distribution_version(package)
+    return inputs
+
+
+def sync_install(src: Path, dst: Path, expected: dict[str, str]) -> None:
+    """Only swap known program components. Never stage Data into the target."""
+    if dst == src or src in dst.parents or dst in src.parents:
+        raise ValueError("部署位置与构建位置重叠")
+    dst.mkdir(parents=True, exist_ok=True)
+    if any((dst / part).is_symlink() or (dst / part).is_junction() for part in PARTS):
+        raise ValueError("目标组件含链接")
+    stage = Path(tempfile.mkdtemp(prefix=".update-", dir=dst))
+    previous = stage / "previous"
+    previous.mkdir()
+    installed = []
+    saved = []
     try:
-        if not dst.is_dir():
-            shutil.copytree(src, dst)
-            for p in src.rglob("*"):
-                copied += 1 if p.is_file() else 0
-            return copied, f"已新建 {dst}"
-        for path in src.rglob("*"):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(src)
-            if rel.parts and rel.parts[0] == "Data":
-                continue  # 用户数据不动
-            out = dst / rel
-            out.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, out)
-            copied += 1
-    except PermissionError as exc:
-        return copied, f"{dst} 写入失败（{exc.filename} 可能正在运行），请先退出程序"
-    return copied, f"已同步到 {dst}"
+        for part in PARTS:
+            source = src / part
+            if source.is_dir():
+                shutil.copytree(source, stage / part)
+            else:
+                shutil.copy2(source, stage / part)
+        if program_files(stage) != expected:
+            raise OSError("暂存校验失败")
+        for part in PARTS:
+            current = dst / part
+            if current.exists():
+                current.rename(previous / part)
+                saved.append(part)
+            (stage / part).rename(current)
+            installed.append(part)
+        if program_files(dst) != expected:
+            raise OSError("部署校验失败")
+    except BaseException:
+        for part in reversed(installed):
+            (dst / part).rename(stage / part)
+        for part in reversed(saved):
+            (previous / part).rename(dst / part)
+        shutil.rmtree(stage)
+        raise
+    shutil.rmtree(stage)
 
 
 def main() -> int:
@@ -198,30 +251,56 @@ def main() -> int:
     parser.add_argument("--work", type=Path, default=staging / "build")
     parser.add_argument("--iscc", type=Path)
     parser.add_argument("--desktop", type=Path, help="覆盖日常使用目录（默认读注册表里的桌面）")
-    parser.add_argument("--no-sync", action="store_true", help="不把新构建同步到日常使用目录")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--sync", action="store_true", help="更新桌面程序")
+    mode.add_argument("--no-sync", action="store_true", help="仅打包（默认）")
     args = parser.parse_args()
+    if args.no_sync and args.desktop:
+        parser.error("--no-sync 与 --desktop 不能同时使用")
     dist = (args.dist or ROOT / "dist").resolve()
     work = args.work.resolve()
     portable = dist if args.dist else staging / "dist"
     app_dir = portable / "HanLin-Notes"
     iscc = args.iscc.resolve() if args.iscc else find_iscc()
-    if not args.skip_main:
+    manifest = portable / "program-files.json"
+    sources = portable / "build-sources.json"
+    before = source_files()
+    if args.skip_main:
+        if json.loads(sources.read_text("utf-8")) != before:
+            raise SystemExit("上次构建与当前源码不一致")
+        expected = json.loads(manifest.read_text("utf-8"))
+        if program_files(app_dir) != expected:
+            raise SystemExit("复用载荷校验失败")
+    else:
         work.mkdir(parents=True, exist_ok=True)
         build_main(portable, work, app_dir)
+        if before != source_files():
+            raise SystemExit("构建期间源码发生变化")
+        expected = program_files(app_dir)
+        manifest.write_text(json.dumps(expected, sort_keys=True), encoding="utf-8")
+        sources.write_text(json.dumps(before, sort_keys=True), encoding="utf-8")
     dist.mkdir(parents=True, exist_ok=True)
     build_setup(dist, app_dir, iscc)
-    if not args.no_sync:
+    if program_files(app_dir) != expected or before != source_files():
+        raise SystemExit("打包期间载荷或来源发生变化")
+    setup = dist / f"HanLin-Notes-Setup-{version()}.exe"
+    setup.with_suffix(".json").write_text(
+        json.dumps({"sha256": file_hash(setup), "sources": before, "files": expected}, sort_keys=True),
+        encoding="utf-8",
+    )
+    if args.sync or args.desktop:
         target = (args.desktop or (desktop_dir() / "HanLin-Notes")).resolve()
         updater = ROOT.parent / "Update-HanLin.ps1"
         canonical = ROOT.parent.parent / "HanLin-Notes"
         if updater.is_file() and target == canonical.resolve():
             subprocess.run(
-                ["pwsh", "-NoProfile", "-File", str(updater), "-App", "Notes", "-BuiltPath", str(app_dir)],
+                ["pwsh", "-NoProfile", "-File", str(updater), "-App", "Notes", "-BuiltPath", str(app_dir),
+                 "-ExpectedManifest", str(manifest)],
                 check=True,
             )
         else:
-            count, note = sync_install(app_dir, target)
-            print(f"日常使用目录：{note}（{count} 个程序文件，Data/ 未改动）")
+            sync_install(app_dir, target, expected)
+            print(f"已校验 {len(expected)} 个程序文件：{target}")
     return 0
 
 
