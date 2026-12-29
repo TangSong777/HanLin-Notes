@@ -1,6 +1,7 @@
 """编辑器查找条与格式快捷键。"""
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
 from PyQt5.QtCore import Qt
@@ -100,6 +101,16 @@ ed.set_mode("edit")
 check("隐藏预览时取消待处理的重绘", not ed._preview_timer.isActive())
 ed.set_mode("preview")
 check("返回预览时显示最新正文", "延迟更新测试" in ed.preview.toPlainText())
+
+ed.set_mode("edit")
+other = lib.add_note(t.id, "note", content="第二篇内容")
+with patch.object(ed, "_refresh_preview", wraps=ed._refresh_preview) as render:
+    ed.set_note(other)
+    ed.edit.appendPlainText("继续编辑")
+    check("编辑模式换文档不排版隐藏的预览", render.call_count == 0)
+    ed.set_mode("split")
+    check("切回分屏只排版最新文档一次", render.call_count == 1
+          and "继续编辑" in ed.preview.toPlainText() and "延迟更新测试" not in ed.preview.toPlainText())
 
 print(f"\n{ok}/{total} PASS")
 sys.exit(0 if ok == total else 1)

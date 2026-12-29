@@ -57,6 +57,15 @@ with TemporaryDirectory() as root:
     lib.archive_note(notes[6].id)
     assert lib.move_notes([notes[6].id], target.id) == 1
     assert lib.notes[notes[6].id].state == "archived"
+    pair = [notes[6].id, note_id]
+    lib.delete_notes(pair)
+    with patch.object(lib, "save", side_effect=OSError("模拟恢复写盘失败")):
+        assert not window._bulk_apply(pair, "restore")
+        assert all(lib.notes[nid].state == "trash" for nid in pair)
+    with patch.object(lib, "save", wraps=lib.save) as save:
+        assert window._bulk_apply(pair, "restore")
+        assert save.call_count == 1
+    assert [lib.notes[nid].state for nid in pair] == ["archived", "active"]
     lib.delete_topic(source.id)
     assert lib.move_notes([note_id], source.id) == 0
     window.close()

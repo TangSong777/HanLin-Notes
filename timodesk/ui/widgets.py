@@ -232,10 +232,16 @@ class NoteCardDelegate(QStyledItemDelegate):
             return _date_text(note.date)
         if note.type == "gallery":
             return f"{len(note.images)} 张图片" + (f" · {note.description}" if note.description else "")
-        lines = content.strip().splitlines()
-        if lines and lines[0].strip().lstrip("# ").strip() == title:
-            lines = lines[1:]
-        return " ".join(line.strip().lstrip("# ").strip() for line in lines)
+        # 卡片只画两行。前缀里只有标题、空白或 Markdown 标记时再向后取。
+        limit = 512
+        while True:
+            lines = content[:limit].strip().splitlines()
+            if lines and lines[0].strip().lstrip("# ").strip() == title:
+                lines = lines[1:]
+            summary = " ".join(line.strip().lstrip("# ").strip() for line in lines)
+            if limit >= len(content) or len(" ".join(summary.split())) >= 256:
+                return summary
+            limit *= 2
 
 
 def _spans(line: str, terms: list[str]) -> list[tuple[int, int]]:

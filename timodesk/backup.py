@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 import zipfile
@@ -50,36 +51,79 @@ def create(lib, stamp: str | None = None, include_attachments: bool = True) -> P
 
     assert isinstance(lib, Library)
     lib.save()
-    base = stamp or datetime.now().strftime("%Y%m%d-%H%M%S")
+    return create_saved(lib.root, stamp, include_attachments)
+
+
+class BackupChanged(OSError):
+    """源文件在打包期间有改动，允许从头重试。"""
+
+
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _inventory(root: Path, include_attachments: bool) -> dict[str, tuple[int, int, int]]:
+    """记录实际参与打包的文件。逐层排除链接和目录联接，避免逐文件反复解析父路径。"""
+    sources = {}
+
+    def collect(folder: Path, prefix: str, suffix: str):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if _is_link(info):
+                    continue
+                rel = prefix + entry.name
+                if stat.S_ISDIR(info.st_mode):
+                    collect(Path(entry.path), rel + "/", suffix)
+                elif stat.S_ISREG(info.st_mode) and entry.name.lower().endswith(suffix):
+                    sources[rel] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    # 设置中的解析密码校验值和整库加密清单都要随库备份。
+    for name in ("library.json", "settings.json", "vault.json"):
+        try:
+            info = (root / name).lstat()
+        except FileNotFoundError:
+            if name == "library.json":
+                raise
+            continue
+        if _is_link(info) or not stat.S_ISREG(info.st_mode):
+            raise OSError(f"无法备份非常规文件 {name}")
+        sources[name] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    folders = {"notes": ".md", "history": ".json"}
+    if include_attachments:
+        folders["attachments"] = ""
+    for name, suffix in folders.items():
+        directory = root / name
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise OSError(f"无法备份非常规目录 {name}")
+        collect(directory, name + "/", suffix)
+    return sources
+
+
+def create_saved(root: Path, stamp: str | None = None, include_attachments: bool = True) -> Path:
+    """压缩已落盘的库。读盘期间发生增删或替换时丢弃临时包，保留上一份备份。"""
+    sources = _inventory(root, include_attachments)
+    base = stamp or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     name = PREFIX + base + (FULL_SUFFIX if include_attachments else "") + ".zip"
-    out = backup_dir(lib.root) / name
+    out = root / "backup" / name
+    out.parent.mkdir(exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".hanlin-backup-", suffix=".tmp", dir=out.parent)
     os.close(fd)
     temporary = Path(name)
     try:
         with zipfile.ZipFile(temporary, "w") as z:
-            _add(z, lib.json_path, "library.json")
-            # 解析密码的校验值存在 settings.json 里；不带它，换台机器恢复备份
-            # 之后 HLP1: 密文就再也解不开了
-            settings_path = lib.root / "settings.json"
-            if settings_path.is_file():
-                _add(z, settings_path, "settings.json")
-            # 开了整库加密时，清单没有口令解不开，必须一起备份
-            manifest = lib.root / "vault.json"
-            if manifest.is_file():
-                _add(z, manifest, "vault.json")
-            dirs = [("notes", "*.md"), ("history", "*.json")]
-            if include_attachments:
-                dirs.append(("attachments", "*"))
-            for dirname, pattern in dirs:
-                base_dir = lib.root / dirname
-                for file in sorted(base_dir.rglob(pattern)):
-                    if file.is_file() and not file.is_symlink() and file.resolve().is_relative_to(base_dir.resolve()):
-                        _add(z, file, file.relative_to(lib.root).as_posix())
+            for rel in sources:
+                _add(z, root / rel, rel)
+        if _inventory(root, include_attachments) != sources:
+            raise BackupChanged("备份期间笔记库有改动，请重试")
         os.replace(temporary, out)
     finally:
         temporary.unlink(missing_ok=True)
-    prune(lib.root)
+    prune(root)
     return out
 
 
@@ -90,7 +134,10 @@ def list_all(root: Path) -> list[dict]:
     items = []
     files = list(d.glob(PREFIX + "*.zip")) + list(d.glob(LEGACY_PREFIX + "*.zip"))
     for p in sorted(files, reverse=True):
-        st = p.stat()
+        try:
+            st = p.stat()
+        except FileNotFoundError:
+            continue  # 另一份备份刚完成，旧文件已轮换。
         items.append(
             {
                 "path": p,

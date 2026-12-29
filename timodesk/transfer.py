@@ -21,10 +21,13 @@ def file_digest(path: Path) -> str:
         return stream_digest(stream)
 
 
-def stream_digest(stream) -> str:
+def stream_digest(stream, *, copy_to=None) -> str:
     digest = hashlib.sha256()
-    for block in iter(lambda: stream.read(1024 * 1024), b""):
+    # 大部分文件是小笔记。避免每次读取都为 1 MiB 的缓冲区分配内存。
+    for block in iter(lambda: stream.read(64 * 1024), b""):
         digest.update(block)
+        if copy_to is not None:
+            copy_to.write(block)
     return digest.hexdigest()
 
 

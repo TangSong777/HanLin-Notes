@@ -1,7 +1,10 @@
 """备份模块：创建、到期判断、保留份数、恢复。"""
 import sys
+import threading
 import time
+import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
 from PyQt5.QtWidgets import QApplication
@@ -129,6 +132,44 @@ lib3.load()
 bodies = [(lib3.content(x.id) or "").strip() for x in lib3.notes.values()]
 check("恢复后库能正常读", bool(bodies) and any(bodies))
 
-# 13. 清空新加的
+# 打包过程中修改已读文件，不能发布混合了两版正文和索引的压缩包。
+from timodesk.app import _schedule_backup
+
+root = root / "concurrent"
+lib = Library(root).load()
+n = lib.add_note(lib.add_topic("并发备份").id, content="备份开始时的正文")
+started = threading.Event()
+resume = threading.Event()
+original_add = backup._add
+attempts = []
+
+
+def pause_after_body(z, path, name):
+    original_add(z, path, name)
+    if name == f"notes/{n.id}.md":
+        attempts.append(threading.current_thread())
+        if len(attempts) == 1:
+            started.set()
+            assert resume.wait(5)
+
+
+with patch.object(backup, "_add", side_effect=pause_after_body):
+    _schedule_backup(lib)
+    try:
+        assert started.wait(5)
+        check("自动备份在后台压缩", attempts[0] is not threading.current_thread())
+        lib.set_content(n.id, "并发编辑后的完整正文")
+        lib.touch(n.id)
+        lib.save()
+    finally:
+        resume.set()
+        app.aboutToQuit.emit()
+check("源文件变化时重做一次", len(attempts) == 2)
+check("已回收过期临时包", not list((root / "backup").glob("*.tmp")))
+with zipfile.ZipFile(backup.list_all(root)[0]["path"]) as archive:
+    check("退出前已写入同一版正文和索引",
+          archive.read(f"notes/{n.id}.md") == lib.note_path(n.id).read_bytes()
+          and archive.read("library.json") == lib.json_path.read_bytes())
+
 print(f"\n{ok}/{total} PASS")
 sys.exit(0 if ok == total else 1)

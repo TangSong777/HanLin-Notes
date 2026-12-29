@@ -211,29 +211,36 @@ def resolve_theme_mode(mode: str) -> str:
 
 
 def _schedule_backup(lib) -> None:
-    """当天的自动备份放到窗口出现之后做。
+    """启动时库已落盘。工作线程只用路径，避免和主线程同时访问可编辑对象。"""
+    from .backup import BackupChanged, create_saved, need_full
 
-    备份要把几十 MB 附件读一遍压成 zip（实测 2.4 秒），摆在 show() 之前会让每天
-    第一次启动多等两秒多。这里先让窗口出来再延后执行；窗口若很快被关掉，退出前
-    补做一次，保证当天真的留下备份。
-    """
-    from .backup import create, need_full
+    root = lib.root
+    completed = False
 
-    done = {"value": False}
-
-    def once():
-        if done["value"]:
-            return
-        done["value"] = True
+    def run():
+        nonlocal completed
         try:
-            # 附件一天打包一次就够；其余时段的每日快照只留索引、正文与历史（约 1 MB），
-            # 否则 38 MB 的附件快照按保留七份算会占掉两百多兆。
-            create(lib, include_attachments=need_full(lib.root))
-        except (OSError, ValueError):
-            pass
+            full = need_full(root)
+            try:
+                create_saved(root, include_attachments=full)
+            except BackupChanged:
+                create_saved(root, include_attachments=full)
+            completed = True
+        except (OSError, ValueError) as exc:
+            import logging
 
-    QTimer.singleShot(2500, once)
-    QCoreApplication.instance().aboutToQuit.connect(once)
+            logging.getLogger(__name__).warning("自动备份未完成 (%s)", type(exc).__name__)
+
+    worker = threading.Thread(target=run, name="HanLinNotesBackup")
+
+    def finish():
+        worker.join()
+        if not completed:
+            # 例如压缩期间用户开始编辑。退出时草稿已保存，再从稳定的磁盘状态补做。
+            run()
+
+    worker.start()
+    QCoreApplication.instance().aboutToQuit.connect(finish)
 
 
 def run():

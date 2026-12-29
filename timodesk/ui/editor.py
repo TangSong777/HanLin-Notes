@@ -374,6 +374,7 @@ class NoteEditor(QWidget):
         self.note: Note | None = None
         self._loading = False
         self._dirty = False
+        self._readonly = False
         self._mode = "split"
         self._preview_stale = False
         self.setObjectName("NotePaper")
@@ -810,7 +811,7 @@ class NoteEditor(QWidget):
         self._loading = True
         self.password_edit.clear()
         self.password_edit.setEchoMode(QLineEdit.Password)
-        self.password_edit.setReadOnly(False)
+        self.password_edit.setReadOnly(self._readonly)
         self._loading = previous
         self.btn_pw_view.setText("查看")
         self._sync_pw_placeholder()
@@ -902,7 +903,7 @@ class NoteEditor(QWidget):
 
     def _edit_password(self):
         n = self.note
-        if n is None or n.type != "account":
+        if n is None or n.type != "account" or self._readonly:
             return
         if not self._ensure_vault():
             return
@@ -1054,9 +1055,10 @@ class NoteEditor(QWidget):
     def set_library(self, lib: Library):
         self.lib = lib
 
-    def set_note(self, note: Note | None, focus: bool = True):
+    def set_note(self, note: Note | None, focus: bool = True, *, defer_preview: bool = False):
         previous_id = self.note.id if self.note else None
         self._preview_timer.stop()
+        self._preview_stale = False
         self.note = note
         self._loading = True
         if note is None:
@@ -1097,7 +1099,11 @@ class NoteEditor(QWidget):
             self.edit.blockSignals(True)
             self.edit.setPlainText(content)
             self.edit.blockSignals(False)
-            self._refresh_preview(reset_scroll=note.id != previous_id)
+            self._preview_stale = True
+            if note.id != previous_id:
+                self.preview.verticalScrollBar().setValue(0)
+            if not defer_preview:
+                self.ensure_preview()
         elif note.type == "gallery":
             self.gallery_desc.blockSignals(True)
             self.gallery_desc.setPlainText(content)
@@ -1140,7 +1146,7 @@ class NoteEditor(QWidget):
                 w.setText(v or "")
                 w.blockSignals(False)
 
-        self._apply_readonly(note.state == "trash")
+        self._apply_readonly(note.state == "trash" or note.id in self.lib.unreadable)
         self._dirty = False
         self.refresh_note_meta()
         self._loading = False
@@ -1174,8 +1180,9 @@ class NoteEditor(QWidget):
         self.btn_color.setIcon(color_icon(self.note.color))
         self.btn_pin.setChecked(bool(self.note.pinned_at))
         self._sync_remind()
-        if self._readonly != (self.note.state == "trash"):
-            self._apply_readonly(self.note.state == "trash")
+        readonly = self.note.state == "trash" or self.note.id in self.lib.unreadable
+        if self._readonly != readonly:
+            self._apply_readonly(readonly)
         self._update_meta_labels()
 
     def _content_widget(self) -> QWidget:
@@ -1190,15 +1197,17 @@ class NoteEditor(QWidget):
             "account": self.account_edit,
         }.get(self.note.type, self.edit)
 
-    def _update_meta_labels(self):
+    def _update_meta_labels(self, text: str | None = None):
         if not self.note:
             return
         n = self.note
-        text = self.current_content()
+        if text is None:
+            text = self.current_content()
         if n.type in ("note", "gallery"):
             title = n.display_title(text)
-            self.generated_title.setText(title)
-            self.generated_title.setToolTip(title)
+            if title != self.generated_title.text():
+                self.generated_title.setText(title)
+                self.generated_title.setToolTip(title)
         chars = len(text.strip())
         if n.type == "gallery":
             self.word_label.setText(f"{len(n.images)} 张图片 · 说明 {chars} 字")
@@ -1211,24 +1220,24 @@ class NoteEditor(QWidget):
         self.time_label.setText(f"创建 {human_time(n.created_at)}   更新 {human_time(n.updated_at)}")
 
     # ================= 编辑事件 =================
-    def _emit(self):
-        if self._loading or not self.note or self.note.state == "trash":
+    def _emit(self, *, update_labels=False):
+        if self._loading or not self.note or self._readonly:
             return
         self._dirty = True
         self.save_state.setText("编辑中…")
-        self.contentChanged.emit(self.note.id, self.current_content(), self.note.title or "")
+        content = self.current_content()
+        if update_labels:
+            self._update_meta_labels(content)
+        self.contentChanged.emit(self.note.id, content, self.note.title or "")
 
     def _on_text_changed(self):
-        self._emit()
-        if self.note and self.note.type == "note":
-            self._update_meta_labels()
+        self._emit(update_labels=True)
         self._preview_stale = True
         if self.preview.isVisible():
             self._preview_timer.start()
 
     def _on_desc_changed(self):
-        self._emit()
-        self._update_meta_labels()
+        self._emit(update_labels=True)
 
     def _on_title_changed(self, text: str):
         if self._loading or not self.note:
@@ -1248,7 +1257,7 @@ class NoteEditor(QWidget):
         self._emit()
 
     def _on_date_changed(self):
-        if self._loading or not self.note:
+        if self._loading or not self.note or self._readonly:
             return
         yearly = self.date_type.currentIndex() == 1
         self.date_year.setVisible(not yearly)
@@ -1504,6 +1513,8 @@ class NoteEditor(QWidget):
         self._add_image(path)
 
     def _add_image(self, path: str, reload: bool = True):
+        if self._readonly:
+            return
         rel = self.lib.import_attachment(path)
         if self.note.type == "gallery":
             self.note.images.append(rel)
@@ -1518,6 +1529,8 @@ class NoteEditor(QWidget):
 
     # ================= 编辑器操作 =================
     def _wrap(self, left: str, right: str):
+        if self._readonly:
+            return
         e = self.edit
         c = e.textCursor()
         if c.hasSelection():
@@ -1529,11 +1542,13 @@ class NoteEditor(QWidget):
         e.setFocus()
 
     def _prefix(self, prefix: str):
+        if self._readonly:
+            return
         e = self.edit
         c = e.textCursor()
         c.beginEditBlock()
-        line_start = e.toPlainText().rfind("\n", 0, c.selectionStart()) + 1
-        c.setPosition(line_start)
+        c.setPosition(c.selectionStart())
+        c.movePosition(QTextCursor.StartOfBlock)
         c.insertText(prefix)
         c.endEditBlock()
         e.setFocus()
@@ -1644,35 +1659,35 @@ class NoteEditor(QWidget):
 
     def _toggle_todo(self, lineno: int):
         """把正文第 lineno 行的 [ ] / [x] 翻过来（保留撤销栈）。"""
-        if self.note and self.note.state == "trash":
+        if not self.note or self._readonly or not 0 <= lineno < self.edit.blockCount():
             return
-        text = self.edit.toPlainText()
-        lines = text.split("\n")
-        if not (0 <= lineno < len(lines)):
-            return
-        m = TASK_RE.match(lines[lineno])
+        block = self.edit.document().findBlockByNumber(lineno)
+        m = TASK_RE.match(block.text())
         if not m:
             return
         checked = m.group(2).lower() == "x"
-        offset = sum(len(x) + 1 for x in lines[:lineno]) + m.start(2)
+        # Qt 的位置按 UTF-16 计数，前面存在 emoji 时也要落到当前行。
+        offset = block.position() + m.start(2)
         cur = QTextCursor(self.edit.document())
         cur.setPosition(offset)
         cur.setPosition(offset + 1, QTextCursor.KeepAnchor)
         cur.insertText(" " if checked else "x")
-        self._emit()
         self._refresh_preview()
 
-    def _refresh_preview(self, *, reset_scroll: bool = False):
+    def ensure_preview(self):
+        if self._mode != "edit" and self._preview_stale:
+            self._refresh_preview()
+
+    def _refresh_preview(self):
         self._preview_timer.stop()
         if not self.note or self.note.type not in ("note", "article"):
             return
         scroll = self.preview.verticalScrollBar()
-        position = 0 if reset_scroll else scroll.value()
+        position = scroll.value()
         self.preview.setHtml(render(self.edit.toPlainText(), self.lib.root, "开始写点什么……"))
         self._preview_stale = False
         self._paint_highlight()
         scroll.setValue(position)
-        self._update_meta_labels()
 
     def _paint_highlight(self):
         """用当前主题的底色标出预览里的搜索命中。"""
@@ -1685,7 +1700,7 @@ class NoteEditor(QWidget):
         fmt.setForeground(QColor(C["accent_text"]))
         doc = self.preview.document()
         sels = []
-        for word in [w for w in term.split() if w]:
+        for word in dict.fromkeys(term.split()):
             cur = QTextCursor(doc)
             while True:
                 cur = doc.find(word, cur)
@@ -1703,10 +1718,10 @@ class NoteEditor(QWidget):
         if term == getattr(self, "_highlight", ""):
             return
         self._highlight = term
-        if self.note and self.note.type in ("note", "article") and self._preview_stale:
-            # 预览已落后（正文还没来得及重渲染），顺手补一次，避免高亮落在旧文本上
-            self._refresh_preview()
-        else:
+        if self._preview_stale:
+            if self.preview.isVisible():
+                self.ensure_preview()
+        elif self.note and self.note.type in ("note", "article"):
             self._paint_highlight()
 
     def set_mode(self, mode: str, *, focus: bool = False):
@@ -1722,8 +1737,8 @@ class NoteEditor(QWidget):
             self.splitter.setSizes([1, 1])
         if mode == "edit":
             self._preview_timer.stop()
-        elif self._preview_stale:
-            self._refresh_preview()
+        else:
+            self.ensure_preview()
         if focus:
             if previous == "edit" and mode != "edit":
                 fade_in(self.preview_panel, FAST, 0.72)
@@ -1736,7 +1751,8 @@ class NoteEditor(QWidget):
         self._sync_editor_icons()
         self.refresh_note_meta()
         try:
-            self._refresh_preview()
+            self._preview_stale = True
+            self.ensure_preview()
         except Exception:
             pass
         if hasattr(self, "wall"):
@@ -1744,15 +1760,18 @@ class NoteEditor(QWidget):
         self.update()
 
     def _apply_readonly(self, ro: bool):
-        """回收站里的笔记只读——想改先恢复出来。"""
+        """保护回收站和读取失败的正文。"""
         self._readonly = ro
         for w in self.findChildren(QWidget):
             if isinstance(w, (QLineEdit, QPlainTextEdit)) and w is not self.find_edit:
                 w.setReadOnly(ro)
         self.format_tools.setEnabled(not ro)
+        for field in (self.date_type, self.date_year, self.date_month, self.date_day, self.date_lunar):
+            field.setEnabled(not ro)
         self.add_images_button.setEnabled(not ro)
         self.wall.setAcceptDrops(not ro)
-        self.save_state.setText("回收站 · 只读" if ro else "")
+        status = "正文读取异常 · 只读" if self.note.id in self.lib.unreadable else "回收站 · 只读"
+        self.save_state.setText(status if ro else "")
 
     def mark_saved(self):
         self._dirty = False

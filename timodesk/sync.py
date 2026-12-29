@@ -86,6 +86,7 @@ from typing import Any, Iterator, Mapping, Sequence
 from PyQt5.QtCore import QLockFile
 
 from .store import Library
+from .transfer import file_digest, stream_digest
 
 from .crypto import MAGIC, NONCE_BYTES, TAG_BYTES, BlobCipher, CryptoError, derive_key, looks_encrypted
 
@@ -403,16 +404,12 @@ def _local_stamp() -> str:
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
     try:
-        with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
+        return file_digest(path)
     except FileNotFoundError as exc:
         raise SnapshotUnstable(f"快照期间文件消失了：{path}") from exc
     except OSError as exc:
         raise SyncError(f"读取文件失败：{path}", code="read_failed") from exc
-    return digest.hexdigest()
 
 
 def _normalize_rel_path(rel: str) -> str:
@@ -449,10 +446,11 @@ def _skip_entry_name(name: str) -> bool:
     return False
 
 
-def _assert_plain_file_path(path: Path) -> None:
+def _assert_plain_file_path(path: Path) -> os.stat_result:
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise InvalidCommitError(f"同步目录包含符号链接或重解析点：{path.name}")
+    return info
 
 
 def _iter_sync_files(root: Path) -> Iterator[tuple[str, Path]]:
@@ -482,8 +480,7 @@ def _iter_sync_files(root: Path) -> Iterator[tuple[str, Path]]:
                     continue
                 path = current / name
                 try:
-                    _assert_plain_file_path(path)
-                    info = path.stat()
+                    info = _assert_plain_file_path(path)
                 except OSError as exc:
                     raise SnapshotUnstable(f"快照期间文件消失了：{path}") from exc
                 if not stat.S_ISREG(info.st_mode):
@@ -642,8 +639,8 @@ def build_snapshot(target: Any, library: Any = None, *, stage: Path | None = Non
     """在临时目录构造一致快照，返回 Snapshot。
 
     target 可以是 Library 实例（有 save/root 属性）或 Data 目录路径。传入
-    Library 时会先 save() 把内存状态落盘。复制前记录源文件 (size, mtime_ns,
-    sha256)，复制后再次校验（并核对副本 sha256），任何变化都抛
+    Library 时会先 save() 把内存状态落盘。复制前记录源文件 (size, mtime_ns)，
+    复制时计算 sha256，之后独立重读源和副本核对摘要，任何变化都抛
     SnapshotUnstable，绝不让调用方上传撕裂快照。调用方可提供自己创建的空暂存目录。
     """
     if library is None:
@@ -668,15 +665,12 @@ def build_snapshot(target: Any, library: Any = None, *, stage: Path | None = Non
     signatures = {}
     try:
         for rel, src in _iter_sync_files(root):
-            try:
-                size_before, mtime_before = _stat_signature(src)
-            except SnapshotUnstable:
-                raise
-            sha_before = _sha256_file(src)
+            size_before, mtime_before = _stat_signature(src)
             dst = _safe_join(stage, rel)
             dst.parent.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.copyfile(str(src), str(dst))
+                with src.open("rb") as source, dst.open("xb") as output:
+                    sha_before = stream_digest(source, copy_to=output)
             except FileNotFoundError as exc:
                 raise SnapshotUnstable(f"快照期间文件消失了：{rel}") from exc
             except OSError as exc:
@@ -1829,7 +1823,7 @@ class SyncClient:
             populated = bool(library.get("notes") or library.get("topics") or len(local) > 1)
             state = "diverged" if populated else "behind"
         else:
-            state = self.status()
+            state = self._compare_head(remote, self._require_token(), local)
 
         if state == "diverged" and remote and remote.get("device") == self.device_id and remote.get("parent") == self.base_commit:
             library = json.loads((self.data_dir / SYNC_FILE).read_text(encoding="utf-8"))
@@ -1907,6 +1901,11 @@ class SyncClient:
         self._require_sync_key()
         token = self._require_token()
         remote = self._remote_head(token)
+        return self._compare_head(remote, token)
+
+    def _compare_head(self, remote: dict[str, Any] | None, token: str,
+                      local: dict[str, tuple[str, int]] | None = None) -> str:
+        """同一轮决策复用本地清单和云端提交，切换资料库前仍单独复核。"""
         base = self.base_commit
         if remote is None:
             return "same" if base is None else "unknown"
@@ -1915,28 +1914,22 @@ class SyncClient:
             return "unknown"
         if base is None:
             return "behind"
-        if base == remote_id:
+        current = base == remote_id
+        if not current:
+            limit = max(1, min(int(self.config.max_chain_depth), 100))
+            chain = self._recent_commits(token, limit)
+            if not any(str(item.get("id") or "") == base for item in chain):
+                return "unknown" if len(chain) >= limit else "diverged"
+        if local is None:
             local = self._local_manifest()
-            if local is None:
-                return "same"
-            files = self._commit_files(base, token)
-            if files is None:
-                return "unknown"
-            return "same" if _manifest_matches(local, files) else "ahead"
-        limit = max(1, min(int(self.config.max_chain_depth), 100))
-        chain = self._recent_commits(token, limit)
-        ids = [str(item.get("id") or "") for item in chain]
-        if base in ids:
-            local = self._local_manifest()
-            if local is None:
-                return "behind"
-            files = self._commit_files(base, token)
-            if files is None:
-                return "unknown"
-            return "behind" if _manifest_matches(local, files) else "diverged"
-        if len(chain) >= limit:
+        if local is None:
+            return "same" if current else "behind"
+        files = self._commit_files(base, token)
+        if files is None:
             return "unknown"
-        return "diverged"
+        if _manifest_matches(local, files):
+            return "same" if current else "behind"
+        return "ahead" if current else "diverged"
 
     # -- 内部：远端读取 ---------------------------------------------------
 
@@ -1995,12 +1988,6 @@ class SyncClient:
             return collect_local_manifest(self.data_dir, cipher=self.cipher)
         except SyncError:
             return None
-
-    def _local_matches(self, files: Any) -> bool:
-        local = self._local_manifest()
-        if local is None:
-            return False
-        return _manifest_matches(local, files)
 
     def _encrypt_snapshot(self, snapshot: Snapshot) -> Snapshot:
         """把快照目录里的明文原地换成密文，并重算清单摘要。
@@ -2489,10 +2476,11 @@ class SyncClient:
                 if before_apply is not None:
                     before_apply()
                 self._ensure_not_busy(maintenance)
-                if expected_local is not None and self._local_manifest() != expected_local:
+                current_local = self._local_manifest()
+                if expected_local is not None and current_local != expected_local:
                     raise SnapshotUnstable("下载期间本地笔记有改动，已保留本地和云端两份。")
                 parent_value = commit.get("parent")
-                if self._local_matches(files):
+                if current_local is not None and _manifest_matches(current_local, files):
                     self._update_credential(
                         {"baseCommit": target_id, "lastSyncAt": _utc_now_iso()}
                     )

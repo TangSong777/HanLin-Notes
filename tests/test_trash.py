@@ -2,6 +2,8 @@
 import shutil
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
 from timodesk.store import Library, to_iso
@@ -48,6 +50,38 @@ lib2.notes[new.id].deleted_at = to_iso(datetime.now(timezone.utc) - timedelta(da
 lib2.save()
 check("全部过期也能清", lib2.purge_trash(30) == 1)
 check("清空后为空", not any(x.state == "trash" for x in lib2.notes.values()))
+
+batch = [lib2.add_note(t.id, content=f"正文 {i}") for i in range(8)]
+lib2.delete_notes([item.id for item in batch])
+for item in batch:
+    item.deleted_at = to_iso(datetime.now(timezone.utc) - timedelta(days=60))
+lib2.save()
+with patch.object(lib2, "save", side_effect=OSError("模拟索引写入失败")):
+    try:
+        lib2.purge_trash(30)
+    except OSError:
+        pass
+check("提交失败时保留索引和正文", len(lib2.notes) == len(batch)
+      and all(lib2.note_path(item.id).exists() for item in batch))
+unlink = Path.unlink
+
+
+def fail_second(path, *args, **kwargs):
+    if path == lib2.note_path(batch[1].id):
+        raise PermissionError("模拟第二个文件被占用")
+    return unlink(path, *args, **kwargs)
+
+
+with patch.object(Path, "unlink", fail_second):
+    try:
+        lib2.purge_trash(30)
+    except PermissionError:
+        pass
+remaining = Library(lib2.root).load()
+check("中途占用时未删除的条目能重载", list(remaining.notes) == [item.id for item in batch[1:]]
+      and not remaining.bad_files)
+with patch.object(lib2, "save", wraps=lib2.save) as save:
+    check("批量清理重试只提交一次索引", lib2.purge_trash(30) == len(batch) - 1 and save.call_count == 1)
 
 print(f"\n{ok}/{total} PASS")
 sys.exit(0 if ok == total else 1)

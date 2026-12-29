@@ -3,6 +3,7 @@
 import shutil
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
 from PyQt5.QtWidgets import QApplication
@@ -41,7 +42,12 @@ app.processEvents()
 
 # 搜索
 w.search.setText("孤独")
-w._apply_search()
+with patch.object(w.editor, "_refresh_preview", wraps=w.editor._refresh_preview) as render:
+    w._apply_search()
+    check("网格预选不渲染隐藏的预览", render.call_count == 0)
+    w._open_search_result()
+    check("打开命中笔记才渲染并高亮", render.call_count == 1 and len(w.editor.preview.extraSelections()) == 1)
+    w._show_library()
 app.processEvents()
 check("搜索命中 2 条", w.note_list.count() == 2)
 check("标题显示搜索词", "搜索" in w.header_label.text())

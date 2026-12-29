@@ -6,7 +6,8 @@ from pathlib import Path
 
 from PyQt5.QtWidgets import QApplication
 
-from timodesk.store import Library
+from timodesk.store import Library, Note
+from timodesk.ui.editor import NoteEditor
 
 ROOT = Path("worklib_bf")
 shutil.rmtree(ROOT, ignore_errors=True)
@@ -51,6 +52,36 @@ check("丢失文件的笔记为空", lib2.content(c.id) == "")
 lib2.save()
 lib3 = Library(ROOT).load()
 check("重载一致", lib3.content(a.id) == "正常内容")
+
+for i in range(260):
+    note = Note(f"test{i}", t.id)
+    lib3.notes[note.id] = note
+    lib3.note_path(note.id).write_text(f"Alpha {i}", encoding="utf-8")
+lib3.save()
+lib3.vault.init("test-passphrase")
+damaged = lib3.note_path("test71")
+broken = damaged.read_bytes()[:-1]
+damaged.write_bytes(broken)
+lib3.load()
+check("并行加载时隔离损坏的密文", lib3.content("test259") == "Alpha 259"
+      and lib3.unreadable == {"test71"} and damaged.name in lib3.bad_files)
+editor = NoteEditor(lib3)
+editor.set_note(lib3.notes["test71"])
+check("不可读正文以只读方式打开", editor.edit.isReadOnly())
+try:
+    lib3.set_content("test71", "")
+except OSError:
+    check("拒绝用空内容覆盖原始密文", damaged.read_bytes() == broken)
+else:
+    check("拒绝用空内容覆盖原始密文", False)
+editor.set_note(lib3.notes["test259"])
+check("其他文档仍可编辑", not editor.edit.isReadOnly())
+check("多词大小写搜索当前正文", [x.id for x in lib3.search("aLPhA 259")] == ["test259"])
+lib3.set_content("test259", "Beta 259")
+check("修改后立即搜到新正文", not lib3.search("Alpha 259") and len(lib3.search("beta 259")) == 1)
+lib3.vault.write_text(lib3.note_path("test259"), "Gamma 259")
+lib3.load()
+check("重新读盘后清空旧搜索内容", not lib3.search("beta 259") and len(lib3.search("gamma 259")) == 1)
 
 print(f"\ntotal: {ok} / {ok + fail}")
 sys.exit(0 if fail == 0 else 1)

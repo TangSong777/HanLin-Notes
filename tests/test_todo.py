@@ -63,6 +63,15 @@ def main():
         html = w.editor.preview.toHtml()
         check("预览里有 todo 链接", "todo:" in html or "☐" in html, html[:80])
 
+        w.editor.edit.setPlainText("😀 测试 1️⃣\n- [ ] 第二行\n第三行")
+        w.editor._toggle_todo(1)
+        check("表情后面的待办只修改方框", w.editor.edit.toPlainText() == "😀 测试 1️⃣\n- [x] 第二行\n第三行")
+        w.editor.edit.moveCursor(w.editor.edit.textCursor().End)
+        w.editor._prefix("## ")
+        check("表情后面的标题插到行首", w.editor.edit.toPlainText().endswith("\n## 第三行"))
+        w.editor.edit.undo()
+        check("可单独撤销标题", w.editor.edit.toPlainText().endswith("- [x] 第二行\n第三行"))
+
         w.close()
     finally:
         shutil.rmtree(root, ignore_errors=True)

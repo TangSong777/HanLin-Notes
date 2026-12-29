@@ -16,14 +16,16 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
 
 from .history import NoteHistory
 from .vault import Vault, VaultError
-from pathlib import Path
 # 笔记类型：与外部导出格式的 type 名称一致
 INBOX_TOPIC = "（未分类）"
 
@@ -87,6 +89,7 @@ TYPE_CODE = {"note": 0, "account": 1, "link": 2, "gallery": 3, "article": 4, "da
 # 笔记状态
 STATES = ("active", "archived", "trash")
 STATE_LABELS = {"active": "笔记", "archived": "归档", "trash": "回收站"}
+_LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
 def _replace_retry(tmp: Path, target: Path, attempts: int = 6) -> None:
@@ -307,9 +310,14 @@ class Note:
         """列表里显示的标题：有标题用标题，否则取正文首行。"""
         if self.title and self.title.strip():
             return self.title.strip()
-        first = next((ln.strip() for ln in (content or "").splitlines() if ln.strip()), "")
-        if first:
-            return first[:80]
+        if content:
+            start = re.search(r"\S", content)
+            if start:
+                # 标题至多 80 字。保留长行在截断位置的空格，只去除真正的行尾空白。
+                pos = start.start()
+                end = _LINE_BREAK.search(content, pos)
+                line_end = end.start() if end else len(content)
+                return content[pos:line_end].rstrip()[:80]
         if self.type == "gallery":
             return f"图库（{len(self.images)} 张）"
         if self.type == "account":
@@ -330,9 +338,8 @@ class Snapshot:
     contents: dict[str, str] = field(default_factory=dict)
 
 
-@functools.lru_cache(maxsize=1024)
-def _lower_search_body(body: str) -> str:
-    return body.lower()
+_NOTE_KEYS = tuple(f.name for f in fields(Note) if f.name != "password_plain")
+_SEARCH_CACHE_BYTES = 16 * 1024 * 1024
 
 
 class Library:
@@ -343,8 +350,11 @@ class Library:
         self.topics: dict[str, Topic] = {}
         self.notes: dict[str, Note] = {}
         self._content: dict[str, str] = {}
+        self._search_bodies: dict[str, str] = {}
+        self._search_bytes = 0
         self.load_error: str | None = None
         self.bad_files: list[str] = []
+        self.unreadable: set[str] = set()
         self._dirty = False
         self._saved_signature: str | None = None
         # 整库加密：vault.enabled() 为真时，索引与正文都要先解锁才能读写
@@ -352,8 +362,8 @@ class Library:
         self.history = NoteHistory(self.root, vault=self.vault)
 
     # ---------- 加解密读写 ----------
-    def _load_text(self, path: Path, *, errors: str = "strict") -> str:
-        return self.vault.read_bytes(path).decode("utf-8", errors)
+    def _load_text(self, path: Path) -> str:
+        return self.vault.read_bytes(path).decode("utf-8")
 
     def _dump(self, path: Path, data: bytes) -> None:
         """原子写入（开了加密就先加密），临时文件用唯一名避免并发互踩。"""
@@ -392,6 +402,30 @@ class Library:
     def exists(self) -> bool:
         return self.json_path.exists()
 
+    def _read_bodies(self, ids: list[str], existing: set[str]) -> tuple[dict[str, str], list[str]]:
+        """只读取这一批正文。工作线程不改动库或访问界面。"""
+        directory = self.notes_dir
+        bodies = {}
+        bad = []
+        for nid in ids:
+            name = f"{nid}.md"
+            if name.lower() not in existing:
+                bad.append(name)
+                bodies[nid] = ""
+                continue
+            try:
+                raw = self.vault.open_bytes((directory / name).read_bytes(), f"notes/{name}")
+            except (OSError, VaultError, ValueError):
+                # 暂时读不到或密文损坏时保留原文件，不把空正文写回去。
+                bad.append(name)
+                continue
+            try:
+                bodies[nid] = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                bad.append(name)
+                bodies[nid] = raw.decode("utf-8", "replace")
+        return bodies, bad
+
     def load(self) -> "Library":
         self.notes_dir.mkdir(parents=True, exist_ok=True)
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
@@ -416,28 +450,31 @@ class Library:
             except OSError:
                 pass
             return self
-        self.topics = {t["id"]: Topic(**t) for t in data.get("topics", [])}
-        self.notes = {n["id"]: Note(**n) for n in data.get("notes", [])}
-        # 一次 listdir 代替逐条 Path.exists()：1000 条笔记省约 40ms（Windows 每次 stat 约 40µs）
+        topics = {t["id"]: Topic(**t) for t in data.get("topics", [])}
+        notes = {n["id"]: Note(**n) for n in data.get("notes", [])}
+        # 一次列目录代替逐条查询文件是否存在。
+        ids = list(notes)
         try:
             existing = {name.lower() for name in os.listdir(self.notes_dir)}
         except OSError:
-            existing = set()
-        for n in self.notes.values():
-            p = self.note_path(n.id)
-            if f"{n.id}.md".lower() not in existing:
-                self.bad_files.append(p.name)
-                self._content[n.id] = ""
-                continue
-            try:
-                self._content[n.id] = self._load_text(p)
-            except UnicodeDecodeError:
-                # 用户可能用别的编辑器把它存成 GBK：尽量读出来，别让整库打不开
-                self.bad_files.append(p.name)
-                self._content[n.id] = self._load_text(p, errors="replace")
-            except OSError:
-                self.bad_files.append(p.name)
-                self._content[n.id] = ""
+            existing = None
+        if existing is None:
+            bodies, bad = {}, [f"{nid}.md" for nid in ids]
+        elif len(ids) < 256:
+            bodies, bad = self._read_bodies(ids, existing)
+        else:
+            # 大库按连续批次并行读盘，按原顺序汇总。避免每个小文件调度一次任务。
+            bodies, bad = {}, []
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                jobs = [pool.submit(self._read_bodies, ids[i:i + 64], existing) for i in range(0, len(ids), 64)]
+                for job in jobs:
+                    part, broken = job.result()
+                    bodies.update(part)
+                    bad.extend(broken)
+        self.topics, self.notes = topics, notes
+        self._content, self.bad_files = bodies, bad
+        self.unreadable = notes.keys() - bodies.keys()
+        self._clear_search_cache()
         self._saved_signature = json.dumps({**data, "savedAt": ""}, ensure_ascii=False, separators=(",", ":"))
         return self
 
@@ -453,13 +490,13 @@ class Library:
                 self.topics[k].to_json()
                 for k in sorted(self.topics, key=lambda k: (self.topics[k].order, self.topics[k].created_at))
             ],
-            "notes": [n.to_json() for n in self.notes.values()],
+            # JSON 编码在当前调用内完成，只有撤销快照需要深拷贝嵌套字段。
+            "notes": [{key: getattr(n, key) for key in _NOTE_KEYS} for n in self.notes.values()],
         }
         # 紧凑输出：1000 条笔记约 630KB → 400KB，序列化 17.8ms → 2.6ms。
         # library.json 是程序内部数据文件，读取只依赖 JSON 本身，与缩进无关。
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        # 打字时只有正文变化（正文单独存 .md），这份索引其实没动；savedAt 只写不读，
-        # 比较时剔掉它，内容一致就不重写整份 library.json（1000 条约 350KB、13ms）。
+        # savedAt 只写不读，比较时剔掉它，内容一致就不重写整份索引。
         signature = text.replace(f'"savedAt":"{payload["savedAt"]}"', '"savedAt":""', 1)
         if signature == self._saved_signature and self.json_path.is_file():
             return
@@ -475,7 +512,8 @@ class Library:
             if note is None:
                 continue
             snap.notes[nid] = note.to_json()
-            snap.contents[nid] = self.content(nid)
+            if nid not in self.unreadable:
+                snap.contents[nid] = self.content(nid)
         for tid in topic_ids:
             topic = self.topics.get(tid)
             if topic is not None:
@@ -500,7 +538,7 @@ class Library:
             data = snap.notes.get(nid)
             if data is None:
                 self.notes.pop(nid, None)
-                self._content.pop(nid, None)
+                self._forget_body(nid)
                 path = self.note_path(nid)
                 if path.exists():
                     try:
@@ -515,8 +553,11 @@ class Library:
             else:
                 for key, value in data.items():
                     setattr(note, key, value)
-            if nid in snap.contents:
+            if nid in snap.contents and nid not in self.unreadable:
                 body = snap.contents[nid]
+                if self._content.get(nid) == body and self.note_path(nid).is_file():
+                    continue
+                self._forget_body(nid)
                 self._content[nid] = body
                 try:
                     self._dump(self.note_path(nid), body.encode("utf-8"))
@@ -525,13 +566,39 @@ class Library:
         self.save()
 
     # ---------- 查询 ----------
+    def _clear_search_cache(self) -> None:
+        self._search_bodies.clear()
+        self._search_bytes = 0
+
+    def _forget_body(self, note_id: str) -> None:
+        body = self._content.pop(note_id, None)
+        lowered = self._search_bodies.pop(body, None)
+        if lowered is not None:
+            self._search_bytes -= sys.getsizeof(lowered)
+
+    def _search_body(self, body: str) -> str:
+        # 全库顺序扫描会让按条数淘汰的 LRU 每轮都失效。按正文复用，预算满后直接匹配。
+        cached = self._search_bodies.get(body)
+        if cached is not None:
+            return cached
+        lowered = body.lower()
+        size = sys.getsizeof(lowered)
+        if self._search_bytes + size <= _SEARCH_CACHE_BYTES:
+            self._search_bodies[body] = body if lowered == body else lowered
+            self._search_bytes += size
+        return lowered
+
     def content(self, note_id: str) -> str:
+        if note_id in self.unreadable:
+            return ""
         if note_id not in self._content:
             p = self.note_path(note_id)
             self._content[note_id] = self._load_text(p) if p.exists() else ""
         return self._content[note_id]
 
     def set_content(self, note_id: str, text: str) -> None:
+        if note_id in self.unreadable:
+            raise OSError("正文读取异常，已禁止覆盖原文件")
         old = self.content(note_id)
         if old and old != text:
             note = self.notes.get(note_id)
@@ -542,6 +609,7 @@ class Library:
                 except OSError:
                     pass
         self._dump(self.note_path(note_id), text.encode("utf-8"))
+        self._forget_body(note_id)
         self._content[note_id] = text
 
     # ---- 账号密码 -----------------------------------------------------
@@ -703,10 +771,7 @@ class Library:
             )).lower()
             missing = [term for term in terms if term not in metadata]
             if missing:
-                # Terms contain no whitespace and cannot match across the field separator.
-                # Cache by body text so edits and synchronization naturally use a new key.
-                body = self.content(n.id)
-                searchable = _lower_search_body(body) if len(body) <= 8192 else body.lower()
+                searchable = self._search_body(self.content(n.id))
                 if any(term not in searchable for term in missing):
                     continue
             hits.append(n)
@@ -753,24 +818,23 @@ class Library:
 
     def delete_topic(self, topic_id: str, hard: bool = False) -> None:
         if hard:
-            for n in [n for n in self.notes.values() if n.topic_id == topic_id]:
-                self.delete_note(n.id, hard=True)
-            self.topics.pop(topic_id, None)
-        else:
-            t = self.topics.get(topic_id)
-            if t:
-                # 记住它原本是归档主题，恢复时才不会一律变成正常主题
-                if t.state == "archived" and not t.archived_at:
-                    t.archived_at = now_iso()
-                t.state = "trash"
-                # 和手机版一致：删主题时，主题里还在用的笔记一起进回收站。
-                # 归档的笔记也算「在用」，否则恢复主题后它们会卡在归档里看不见。
-                ts = now_iso()
-                t.deleted_at = ts
-                for n in self.notes.values():
-                    if n.topic_id == topic_id and n.state != "trash":
-                        n.state = "trash"
-                        n.deleted_at = ts
+            self.purge_topic(topic_id)
+            return
+        t = self.topics.get(topic_id)
+        if not t:
+            return
+        # 记住它原本是归档主题，恢复时才不会一律变成正常主题
+        if t.state == "archived" and not t.archived_at:
+            t.archived_at = now_iso()
+        t.state = "trash"
+        # 和手机版一致：删主题时，主题里还在用的笔记一起进回收站。
+        # 归档的笔记也算「在用」，否则恢复主题后它们会卡在归档里看不见。
+        ts = now_iso()
+        t.deleted_at = ts
+        for n in self.notes.values():
+            if n.topic_id == topic_id and n.state != "trash":
+                n.state = "trash"
+                n.deleted_at = ts
         self.save()
 
     def trashed_topics(self) -> list[Topic]:
@@ -814,11 +878,7 @@ class Library:
         if topic_id not in self.topics:
             return 0
         ids = [n.id for n in self.notes.values() if n.topic_id == topic_id]
-        for nid in ids:
-            self.delete_note(nid, hard=True)
-        self.topics.pop(topic_id, None)
-        self.save()
-        return len(ids)
+        return self._purge_notes(ids, topic_id=topic_id)
 
     def reorder_topics(self, ordered_ids: list[str]) -> None:
         for i, tid in enumerate(ordered_ids):
@@ -866,48 +926,70 @@ class Library:
         cutoff = time.time() - days * 86400
         gone = [
             n.id
-            for n in list(self.notes.values())
+            for n in self.notes.values()
             if n.state == "trash" and 0 < parse_iso(n.deleted_at or n.updated_at) < cutoff
         ]
-        for nid in gone:
-            self.delete_note(nid, hard=True)
-        if gone:
+        return self._purge_notes(gone)
+
+    def _purge_notes(self, note_ids, *, topic_id: str | None = None) -> int:
+        """先提交一次索引。若写盘失败，正文和历史仍在原位。"""
+        pending = {nid: self.notes[nid] for nid in note_ids if nid in self.notes}
+        if not pending and topic_id is None:
+            return 0
+        count = len(pending)
+        original = self.notes
+        self.notes = {nid: note for nid, note in original.items() if nid not in pending}
+        topic = self.topics.pop(topic_id) if topic_id is not None else None
+        try:
             self.save()
-        return len(gone)
+        except Exception:
+            self.notes = original
+            if topic is not None:
+                self.topics[topic.id] = topic
+            raise
+        for nid in list(pending):
+            try:
+                self.note_path(nid).unlink(missing_ok=True)
+            except OSError:
+                # 保留本次未能移除的条目，便于解除文件占用后重试。
+                self.notes.update(pending)
+                if topic is not None:
+                    self.topics[topic.id] = topic
+                self.save()
+                raise
+            del pending[nid]
+            self._forget_body(nid)
+            self.unreadable.discard(nid)
+            try:
+                self.history.drop(nid)
+            except OSError:
+                pass
+        return count
 
     def delete_note(self, note_id: str, hard: bool = False) -> None:
         self.delete_notes([note_id], hard)
 
     def delete_notes(self, note_ids, hard: bool = False) -> int:
         """批量删除（只写一次盘）。"""
-        n = 0
+        if hard:
+            return self._purge_notes(note_ids)
         deleted_at = now_iso()
         previous = []
         for note_id in dict.fromkeys(note_ids):
             note = self.notes.get(note_id)
-            if not note or (not hard and note.state == "trash"):
+            if not note or note.state == "trash":
                 continue
-            if hard:
-                self.note_path(note_id).unlink(missing_ok=True)
-                self.notes.pop(note_id, None)
-                self._content.pop(note_id, None)
-                try:
-                    self.history.drop(note_id)
-                except OSError:
-                    pass
-            else:
-                previous.append((note, note.state, note.deleted_at))
-                note.state = "trash"
-                note.deleted_at = deleted_at
-            n += 1
-        if n:
+            previous.append((note, note.state, note.deleted_at))
+            note.state = "trash"
+            note.deleted_at = deleted_at
+        if previous:
             try:
                 self.save()
             except OSError:
                 for note, state, stamp in previous:
                     note.state, note.deleted_at = state, stamp
                 raise
-        return n
+        return len(previous)
 
     def empty_trash(self) -> int:
         """清空回收站，返回彻底删除的条数（一次写盘）。"""
@@ -941,26 +1023,35 @@ class Library:
         for t in self.sorted_topics():
             if t.name == INBOX_TOPIC:
                 return t.id
-        t = self.add_topic(INBOX_TOPIC)
-        self.save()
-        return t.id
+        return self.add_topic(INBOX_TOPIC).id
 
     def restore_note(self, note_id: str) -> None:
-        n = self.notes.get(note_id)
-        if not n:
-            return
-        t = self.topics.get(n.topic_id)
-        if not t or t.state == "trash":
-            # 原主题已经删了，恢复时落到「（未分类）」，不要变成孤儿笔记
-            n.topic_id = self.inbox_topic_id()
-            t = self.topics.get(n.topic_id)
-        # 原来归档的笔记，从回收站恢复后仍然归档，别把它悄悄变回正常笔记
-        if n.archived_at or (t and t.state == "archived"):
-            n.state = "archived"
-        else:
-            n.state = "active"
-        n.deleted_at = None
-        self.save()
+        self.restore_notes([note_id])
+
+    def restore_notes(self, note_ids) -> int:
+        notes = [self.notes[nid] for nid in dict.fromkeys(note_ids) if nid in self.notes]
+        if not notes:
+            return 0
+        # 先处理缺失的主题，避免创建「未分类」时把恢复到一半的状态写盘。
+        missing = {
+            n.topic_id for n in notes
+            if n.topic_id not in self.topics or self.topics[n.topic_id].state == "trash"
+        }
+        inbox = self.inbox_topic_id() if missing else None
+        previous = [(n, n.topic_id, n.state, n.deleted_at) for n in notes]
+        for note in notes:
+            if inbox is not None and note.topic_id in missing:
+                note.topic_id = inbox
+            archived = note.archived_at or self.topics[note.topic_id].state == "archived"
+            note.state = "archived" if archived else "active"
+            note.deleted_at = None
+        try:
+            self.save()
+        except OSError:
+            for note, topic_id, state, deleted_at in previous:
+                note.topic_id, note.state, note.deleted_at = topic_id, state, deleted_at
+            raise
+        return len(notes)
 
     def archive_note(self, note_id: str, archived: bool = True) -> None:
         self.archive_notes([note_id], archived)

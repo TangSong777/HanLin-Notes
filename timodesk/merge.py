@@ -391,7 +391,7 @@ def merge_into(
         for nid in doomed:
             local.notes.pop(nid, None)
             local.note_path(nid).unlink(missing_ok=True)
-            local._content.pop(nid, None)          # noqa: SLF001 - 与 store 内部缓存同步
+            local._forget_body(nid)
             try:
                 local.history.drop(nid)
             except OSError:

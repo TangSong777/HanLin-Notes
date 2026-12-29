@@ -684,6 +684,7 @@ class MainWindow(QMainWindow):
         if note is None:
             return
         self._sync_document_topic(note)
+        self.editor.ensure_preview()
         self.workspace.open_page(self.document_page, 1, animate=animate)
         if focus:
             self.editor.focus_document()
@@ -864,10 +865,12 @@ class MainWindow(QMainWindow):
     def _save_view(self):
         kind, topic_id = self.view
         try:
-            self.settings.set("last_view", {"kind": kind, "topic": topic_id or ""})
             note = getattr(self.editor, "note", None)
-            self.settings.set("last_note", note.id if note else "")
-            self.settings.set("last_document", self.workspace.currentWidget() is self.document_page)
+            self.settings.update({
+                "last_view": {"kind": kind, "topic": topic_id or ""},
+                "last_note": note.id if note else "",
+                "last_document": self.workspace.currentWidget() is self.document_page,
+            })
         except Exception:
             pass
 
@@ -1012,7 +1015,6 @@ class MainWindow(QMainWindow):
                     return
                 with self.undoable(f"重命名主题「{topic.name}」", topic_ids=[topic.id]):
                     self.lib.rename_topic(topic.id, name)
-                    self.lib.save()
                 self.refresh_topics()
                 if self.view == ("topic", topic.id):
                     self._reload_notes()
@@ -1031,7 +1033,6 @@ class MainWindow(QMainWindow):
             children = [n.id for n in self.lib.notes.values() if n.topic_id == topic.id]
             with self.undoable(f"删除主题「{topic.name}」", note_ids=children, topic_ids=[topic.id]):
                 self.lib.delete_topic(topic.id)
-                self.lib.save()
             self.refresh_topics()
             self.select_nav("all")
 
@@ -1166,7 +1167,6 @@ class MainWindow(QMainWindow):
         with self.undoable("新建主题") as scope:
             t = self.lib.add_topic(name)
             scope.topics.add(t.id)
-            self.lib.save()
         if self.topic_filter == "archived":
             self._set_topic_filter("active")
         self.refresh_topics()
@@ -1271,7 +1271,8 @@ class MainWindow(QMainWindow):
             if select_id:
                 self._smooth_scroll_to(found)
             if self.editor.note is not next_note:
-                self.editor.set_note(next_note, focus=False)
+                on_grid = self.workspace.currentWidget() is self.library_page
+                self.editor.set_note(next_note, focus=False, defer_preview=on_grid)
             else:
                 self.editor.refresh_note_meta()
             self._sync_document_topic(next_note)
@@ -1369,7 +1370,7 @@ class MainWindow(QMainWindow):
             with QSignalBlocker(self.note_list):
                 self.note_list.setCurrentRow(previous)
             return
-        self.editor.set_note(note, focus=False)
+        self.editor.set_note(note, focus=False, defer_preview=self.workspace.currentWidget() is self.library_page)
 
     def _note_menu(self, pos):
         items = self.note_list.selectedItems()
@@ -1600,8 +1601,7 @@ class MainWindow(QMainWindow):
                 elif kind in ("archive", "unarchive"):
                     self.lib.archive_notes(ids, kind == "archive")
                 elif kind == "restore":
-                    for nid in ids:
-                        self.lib.restore_note(nid)
+                    self.lib.restore_notes(ids)
                 elif kind in ("delete", "purge"):
                     if not self.lib.delete_notes(ids, hard=kind == "purge"):
                         return False
@@ -1637,7 +1637,6 @@ class MainWindow(QMainWindow):
         with self.undoable(f"新建{TYPE_LABELS.get(note_type, '笔记')}") as scope:
             note = self.lib.add_note(topic_id, note_type, "", None)
             scope.notes.add(note.id)
-            self.lib.save()
         self.settings.set("last_topic_id", topic_id)
         self.refresh_topics()
         if self.view != ("topic", topic_id):
@@ -1697,14 +1696,15 @@ class MainWindow(QMainWindow):
         return self._flush_save()
 
     def _refresh_item(self, note_id: str):
-        for i in range(self.note_list.count()):
-            item = self.note_list.item(i)
-            if item.data(Qt.UserRole) == note_id:
-                note = self.lib.notes.get(note_id)
-                if note:
-                    item.setText(note.display_title(self.lib.content(note_id)))
-                self.note_list.update(self.note_list.indexFromItem(item))
-                break
+        item = self.note_list.currentItem()
+        if item is None or item.data(Qt.UserRole) != note_id:
+            # 切换卡片时，待保存的可能是前一条。
+            items = (self.note_list.item(i) for i in range(self.note_list.count()))
+            item = next((it for it in items if it.data(Qt.UserRole) == note_id), None)
+        note = self.lib.notes.get(note_id)
+        if item is not None and note is not None:
+            item.setText(note.display_title(self.lib.content(note_id)))
+            self.note_list.update(self.note_list.indexFromItem(item))
 
     def _toggle_preview(self):
         if not self.editor.note:
@@ -1828,7 +1828,6 @@ class MainWindow(QMainWindow):
             note = self.lib.add_note(topic_id, "article", content=body, title=title)
         else:
             note = self.lib.add_note(topic_id, "note", content=body, title=stem)
-        self.lib.save()
         self.refresh_topics()
         self._reload_notes(select_id=note.id, animate=True)
         self._open_document()
@@ -2153,8 +2152,8 @@ class MainWindow(QMainWindow):
         """回收站里的主题：恢复（连同笔记）或彻底删除。"""
         from .dialogs import TrashTopicsDialog
 
-        trash_ids = [t.id for t in self.lib.topics.values() if t.state == "trash"]
-        note_ids = [n.id for n in self.lib.notes.values() if n.topic_id in set(trash_ids)]
+        trash_ids = {t.id for t in self.lib.topics.values() if t.state == "trash"}
+        note_ids = [n.id for n in self.lib.notes.values() if n.topic_id in trash_ids]
         with self.undoable("整理已删除的主题", note_ids=note_ids, topic_ids=trash_ids):
             dlg = TrashTopicsDialog(self, self.lib)
             dlg.exec_()

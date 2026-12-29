@@ -162,6 +162,7 @@ def import_export(src: str | os.PathLike, lib: Library, progress=None, mode: str
         if mode == "merge":
             staged.topics, staged.notes = deepcopy((lib.topics, lib.notes))
             staged._content = lib._content.copy()
+            staged.unreadable = lib.unreadable.copy()
             if lib.notes_dir.exists():
                 shutil.copytree(lib.notes_dir, staged.notes_dir, dirs_exist_ok=True)
         if lib.attachments_dir.exists():
@@ -195,6 +196,8 @@ def import_export(src: str | os.PathLike, lib: Library, progress=None, mode: str
                 raise OSError(f"导入回滚失败，原文件保留于 {old}") from error
             raise
         lib.topics, lib.notes, lib._content = staged.topics, staged.notes, staged._content
+        lib.unreadable = staged.unreadable
+        lib._clear_search_cache()
         lib._saved_signature = staged._saved_signature
         return report
     finally:

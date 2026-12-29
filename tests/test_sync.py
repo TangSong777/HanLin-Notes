@@ -423,6 +423,10 @@ class TestUploadThenPull(SyncTestBase):
         self.assertIn(note.id, lib_b.notes)
         self.assertEqual(lib_b.content(note.id), "你好，云同步。")
         self.assertEqual(b.status(), "same")
+        with patch.object(b, "_local_manifest", wraps=b._local_manifest) as scan, \
+                patch.object(b, "_remote_head", wraps=b._remote_head) as head:
+            self.assertEqual(b.sync_once()["state"], "same")
+            self.assertEqual((scan.call_count, head.call_count), (1, 1))
 
         # 已一致时再 pull：不切换、不产生新备份
         backups = len(self.backup_dirs(b.data_dir))
