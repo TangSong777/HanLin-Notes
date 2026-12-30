@@ -56,6 +56,13 @@ check("已选中第一处", "alpha" in ed.edit.textCursor().selectedText())
 ed._find_step(forward=True)
 app.processEvents()
 check("下一处仍选中 alpha", "alpha" in ed.edit.textCursor().selectedText())
+cached_revision = ed._find_cache_revision
+cached_text = ed._find_cache_text
+ed._find_step(forward=False)
+check("方向键复用查找正文快照", ed._find_cache_revision == cached_revision and ed._find_cache_text is cached_text)
+ed.edit.appendPlainText(" alpha")
+ed._find_step(forward=True)
+check("正文变化后查找缓存失效", ed._find_cache_revision != cached_revision and ed.find_count.text() == "3 处")
 
 # 5. 无匹配
 ed.find_edit.setText("不存在的词xyz")

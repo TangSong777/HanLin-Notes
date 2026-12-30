@@ -377,6 +377,10 @@ class NoteEditor(QWidget):
         self._readonly = False
         self._mode = "split"
         self._preview_stale = False
+        self._find_cache_field = None
+        self._find_cache_revision = None
+        self._find_cache_text = ""
+        self._find_cache_counts = {}
         self.setObjectName("NotePaper")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self._build_ui()
@@ -652,7 +656,12 @@ class NoteEditor(QWidget):
             self.find_count.setText("")
             return
         field = self.preview if self._mode == "preview" else self.edit
-        total = field.toPlainText().count(needle)
+        text = self._find_plain_text(field)
+        if needle not in self._find_cache_counts:
+            self._find_cache_counts[needle] = text.count(needle)
+            if len(self._find_cache_counts) > 16:
+                self._find_cache_counts.pop(next(iter(self._find_cache_counts)))
+        total = self._find_cache_counts[needle]
         self.find_count.setText(f"{total} 处" if total else "无匹配")
         if not total:
             return
@@ -668,6 +677,24 @@ class NoteEditor(QWidget):
             cur.movePosition(QTextCursor.Start if forward else QTextCursor.End)
             field.setTextCursor(cur)
             field.find(needle, flags)
+
+    def _find_plain_text(self, field):
+        """Reuse the plain-text conversion while navigating one document.
+
+        QTextEdit.find() keeps the cursor position, but converting a large
+        document with toPlainText() for every direction key was still an
+        avoidable full-document allocation. Qt increments the document
+        revision for edits and HTML preview rebuilds, so that revision is the
+        invalidation boundary for this small cache.
+        """
+        document = field.document()
+        revision = document.revision()
+        if self._find_cache_field is not field or self._find_cache_revision != revision:
+            self._find_cache_field = field
+            self._find_cache_revision = revision
+            self._find_cache_text = field.toPlainText()
+            self._find_cache_counts.clear()
+        return self._find_cache_text
 
     @staticmethod
     def _field_card(title: str):
@@ -1059,6 +1086,10 @@ class NoteEditor(QWidget):
         previous_id = self.note.id if self.note else None
         self._preview_timer.stop()
         self._preview_stale = False
+        self._find_cache_field = None
+        self._find_cache_revision = None
+        self._find_cache_text = ""
+        self._find_cache_counts.clear()
         self.note = note
         self._loading = True
         if note is None:
