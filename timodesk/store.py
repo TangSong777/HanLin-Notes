@@ -21,6 +21,8 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -175,8 +177,6 @@ def to_iso(dt) -> str:
 
 def from_iso(s: str | None):
     """ISO 时间 → 本地 datetime（无值返回 None）。"""
-    from datetime import datetime
-
     if not s:
         return None
     try:
@@ -231,8 +231,6 @@ def parse_iso(s: str | None) -> float:
     if not s:
         return 0.0
     try:
-        from datetime import datetime
-
         txt = s.replace("Z", "+00:00")
         # 兼容没有毫秒/时区的写法
         return datetime.fromisoformat(txt).timestamp()
@@ -798,44 +796,62 @@ class Library:
         t.updated_at = now_iso()
         self.save()
 
+    @contextmanager
+    def _topic_change(self, topic: Topic):
+        """Keep topic and note objects consistent when the index cannot be saved."""
+        previous = topic.state, topic.archived_at, topic.deleted_at, topic.updated_at, topic.order
+        children = [note for note in self.notes.values() if note.topic_id == topic.id]
+        original = [(note, note.state, note.archived_at, note.deleted_at) for note in children]
+        try:
+            yield children
+            self.save()
+        except Exception:
+            topic.state, topic.archived_at, topic.deleted_at, topic.updated_at, topic.order = previous
+            for note, state, archived, deleted in original:
+                note.state, note.archived_at, note.deleted_at = state, archived, deleted
+            raise
+
     def archive_topic(self, topic_id: str, archived: bool = True) -> None:
         topic = self.topics.get(topic_id)
         target = "archived" if archived else "active"
         if topic is None or topic.state not in ("active", "archived") or topic.state == target:
             return
-        topic.state = target
-        topic.updated_at = now_iso()
-        topic.archived_at = topic.updated_at if archived else None
-        for note in self.notes.values():
-            if note.topic_id != topic_id or note.state == "trash":
-                continue
-            if archived and note.state == "archived" and not note.archived_at:
-                note.archived_at = topic.updated_at
-            if archived or not note.archived_at:
-                # A note's own archive timestamp survives changes to its topic.
-                note.state = target
-        self.save()
+        with self._topic_change(topic) as children:
+            topic.state = target
+            topic.updated_at = now_iso()
+            topic.archived_at = topic.updated_at if archived else None
+            for note in children:
+                if note.state == "trash":
+                    continue
+                if archived and note.state == "archived" and not note.archived_at:
+                    note.archived_at = topic.updated_at
+                if archived or not note.archived_at:
+                    # A note's own archive timestamp survives changes to its topic.
+                    note.state = target
 
     def delete_topic(self, topic_id: str, hard: bool = False) -> None:
         if hard:
             self.purge_topic(topic_id)
             return
         t = self.topics.get(topic_id)
-        if not t:
+        if not t or t.state == "trash":
             return
-        # 记住它原本是归档主题，恢复时才不会一律变成正常主题
-        if t.state == "archived" and not t.archived_at:
-            t.archived_at = now_iso()
-        t.state = "trash"
-        # 和手机版一致：删主题时，主题里还在用的笔记一起进回收站。
-        # 归档的笔记也算「在用」，否则恢复主题后它们会卡在归档里看不见。
-        ts = now_iso()
-        t.deleted_at = ts
-        for n in self.notes.values():
-            if n.topic_id == topic_id and n.state != "trash":
-                n.state = "trash"
-                n.deleted_at = ts
-        self.save()
+        with self._topic_change(t) as children:
+            # Existing libraries identify a batch by its millisecond UTC stamp.
+            # A note deleted independently in the same tick must stay in trash.
+            used = {note.deleted_at for note in children if note.state == "trash"}
+            stamp = now_iso()
+            while stamp in used:
+                instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                stamp = to_iso(instant + timedelta(milliseconds=1))
+            if t.state == "archived" and not t.archived_at:
+                t.archived_at = stamp
+            t.state = "trash"
+            t.deleted_at = stamp
+            for note in children:
+                if note.state != "trash":
+                    note.state = "trash"
+                    note.deleted_at = stamp
 
     def trashed_topics(self) -> list[Topic]:
         """回收站里的主题，最近删的在前。"""
@@ -855,23 +871,20 @@ class Library:
         if not t or t.state != "trash":
             return 0
         stamp = t.deleted_at
-        # 原来是归档主题的，恢复后仍回归档区，不要混进正常主题里
-        t.state = "archived" if t.archived_at else "active"
-        t.deleted_at = None
-        t.updated_at = now_iso()
-        # 回收站期间列表被重新排过，旧 order 可能已被占用，恢复就排到最后
-        others = [x.order for x in self.topics.values() if x.state != "trash" and x.id != topic_id]
-        t.order = (max(others) + 1) if others else 0.0
-        n = 0
-        if stamp:
-            for note in self.notes.values():
-                if note.topic_id == topic_id and note.state == "trash" and note.deleted_at == stamp:
-                    # 恢复后跟着主题走：归档主题里的仍归归档，正常主题里当初归档过的也仍归归档
+        restored = 0
+        with self._topic_change(t) as children:
+            t.state = "archived" if t.archived_at else "active"
+            t.deleted_at = None
+            t.updated_at = now_iso()
+            # 回收站期间列表可能重新排过，恢复到末尾。
+            others = [x.order for x in self.topics.values() if x.state != "trash" and x.id != topic_id]
+            t.order = (max(others) + 1) if others else 0.0
+            for note in children:
+                if stamp and note.state == "trash" and note.deleted_at == stamp:
                     note.state = "archived" if (t.state == "archived" or note.archived_at) else "active"
                     note.deleted_at = None
-                    n += 1
-        self.save()
-        return n
+                    restored += 1
+        return restored
 
     def purge_topic(self, topic_id: str) -> int:
         """彻底删掉主题与它名下所有笔记（含回收站），返回删掉的笔记数。"""

@@ -2,6 +2,7 @@
 """已删除主题：找回（连带笔记）/ 彻底删除。"""
 import shutil
 import sys
+from unittest.mock import patch
 from pathlib import Path
 
 from PyQt5.QtWidgets import QApplication
@@ -34,9 +35,27 @@ lib.set_content(n1.id, "a")
 lib.set_content(n2.id, "b")
 lib.save()
 
-lib.delete_note(n1.id)          # 单独进回收站
-lib.delete_topic(t.id)          # 主题 + 剩下的笔记一起进回收站
-lib.save()
+def check_rollback(operation, name):
+    before = (vars(t).copy(), vars(n1).copy(), vars(n2).copy())
+    with patch.object(lib, "save", side_effect=OSError("模拟写入失败")):
+        try:
+            operation(t.id)
+        except OSError:
+            check(name, before == (vars(t), vars(n1), vars(n2)))
+        else:
+            check(name, False)
+
+
+check_rollback(lib.archive_topic, "归档写入失败后恢复原状态")
+check_rollback(lib.delete_topic, "删除写入失败后恢复原状态")
+with patch("timodesk.store.now_iso", return_value="2026-12-30T23:59:59.999Z"):
+    lib.delete_note(n1.id)
+    lib.delete_topic(t.id)
+check("同一毫秒独立删除与主题删除分开", t.deleted_at == "2026-12-31T00:00:00.000Z")
+lib.delete_topic(t.id)
+check("重复操作保留原批次", t.deleted_at == n2.deleted_at)
+check_rollback(lib.restore_topic, "恢复写入失败后仍保留原批次")
+lib = Library(ROOT).load()
 
 check("主题在回收站列表", [x.id for x in lib.trashed_topics()] == [t.id])
 check("主题有删除时间", bool(lib.topics[t.id].deleted_at))
