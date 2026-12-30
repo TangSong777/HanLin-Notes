@@ -29,13 +29,13 @@ class Command:
     label: str
     before: Snapshot
     after: Snapshot
-    note_ids: set[str] = field(default_factory=set)
-    topic_ids: set[str] = field(default_factory=set)
+    note_ids: set[str] = field(init=False)
+    topic_ids: set[str] = field(init=False)
     # 界面状态（排序方式等）：撤销恢复 before，重做恢复 after
     before_state: dict = field(default_factory=dict)
     after_state: dict = field(default_factory=dict)
-    # 回滚数据之后调一下，让界面跟着变（参数是「该恢复成哪一份界面状态」）
-    on_change: Callable[[dict], None] | None = None
+    # 回滚成功后按受影响的字段刷新界面。
+    on_change: Callable[[dict, Snapshot], None] | None = None
 
 
 class UndoStack:
@@ -71,12 +71,13 @@ class UndoStack:
 
     # ---------- 记录 ----------
     def push(self, cmd: Command) -> None:
-        if not cmd.note_ids and not cmd.topic_ids and not cmd.before_state:
+        before, after = cmd.before, cmd.after
+        cmd.before = before.changes_from(after)
+        cmd.after = after.changes_from(before)
+        cmd.note_ids = cmd.before.notes.keys() | cmd.after.notes.keys()
+        cmd.topic_ids = cmd.before.topics.keys() | cmd.after.topics.keys()
+        if not cmd.note_ids and not cmd.topic_ids and cmd.before_state == cmd.after_state:
             return
-        if cmd.before.notes == cmd.after.notes and cmd.before.topics == cmd.after.topics:
-            if cmd.before_state == cmd.after_state:
-                # 什么都没变（比如在对话框里点了取消），不必占一格
-                return
         self._done.append(cmd)
         self._undone.clear()
 
@@ -88,19 +89,19 @@ class UndoStack:
     def undo(self) -> str | None:
         if not self._done:
             return None
-        cmd = self._done.pop()
-        self.lib.restore(cmd.before, cmd.note_ids, cmd.topic_ids)
-        self._undone.append(cmd)
+        cmd = self._done[-1]
+        cmd.after = self.lib.restore(cmd.before, cmd.note_ids, cmd.topic_ids, expected=cmd.after)
+        self._undone.append(self._done.pop())
         if cmd.on_change:
-            cmd.on_change(cmd.before_state)
+            cmd.on_change(cmd.before_state, cmd.before)
         return cmd.label
 
     def redo(self) -> str | None:
         if not self._undone:
             return None
-        cmd = self._undone.pop()
-        self.lib.restore(cmd.after, cmd.note_ids, cmd.topic_ids)
-        self._done.append(cmd)
+        cmd = self._undone[-1]
+        cmd.before = self.lib.restore(cmd.after, cmd.note_ids, cmd.topic_ids, expected=cmd.before)
+        self._done.append(self._undone.pop())
         if cmd.on_change:
-            cmd.on_change(cmd.after_state)
+            cmd.on_change(cmd.after_state, cmd.after)
         return cmd.label

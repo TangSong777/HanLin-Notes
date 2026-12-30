@@ -3,6 +3,7 @@ import shutil
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -217,6 +218,73 @@ check("列表里 Ctrl+Z 撤销排序", w.sort_mode == mode_before)
 QTest.keyClick(w.note_list, Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
 app.processEvents()
 check("Ctrl+Shift+Z 重做排序", w.sort_mode == other)
+
+# ---------- 15 编辑与元数据撤销互不覆盖 ----------
+w.undo_stack.clear()
+w.view = ("all", None)
+article = lib.add_note(primary.id, "article", "最初正文", "原题")
+w._reload_notes(select_id=article.id)
+w._open_document(animate=False)
+w._bulk_apply([article.id], "pin")
+w.editor.title_edit.setText("新标题")
+w.editor.edit.insertPlainText("追加")
+w.editor.edit.selectAll()
+w.undo()
+saved = Library(ROOT).load()
+check("撤销置顶保留之后的编辑", not article.pinned_at and saved.content(article.id) == "追加最初正文"
+      and saved.notes[article.id].title == "新标题")
+check("元数据撤销保留正文选区及文字撤销栈", w.editor.edit.textCursor().hasSelection()
+      and w.editor.edit.document().isUndoAvailable())
+with patch.object(lib, "save", side_effect=OSError("index busy")):
+    check("重做失败保留原记录", w.redo() is None and not article.pinned_at and w.undo_stack.can_redo())
+w.redo()
+check("解除占用后可重做", bool(article.pinned_at) and lib.content(article.id) == "追加最初正文")
+
+with w.undoable("只改正文", note_ids=[article.id]):
+    lib.set_content(article.id, "下一版")
+w.editor.set_note(article)
+w.undo()
+check("正文单独变更能撤销并刷新编辑器", w.editor.edit.toPlainText() == "追加最初正文")
+w.redo()
+check("正文单独变更能重做并刷新编辑器", w.editor.edit.toPlainText() == "下一版")
+
+with w.undoable("新建后继续编辑") as scope:
+    created = lib.add_note(primary.id, "gallery")
+    scope.notes.add(created.id)
+created.images.append("追加.png")
+lib.set_content(created.id, "后来写的说明")
+lib.save()
+w.undo()
+w.redo()
+saved = Library(ROOT).load()
+check("重做新建时恢复追加的内容", saved.notes[created.id].images == ["追加.png"]
+      and saved.content(created.id) == "后来写的说明")
+
+# ---------- 16 批处理写盘失败 ----------
+pair = sorted([article.id, created.id])
+with w.undoable("批量替换正文", note_ids=pair):
+    for key in pair:
+        lib.set_content(key, "改后" + key)
+original_dump = lib._dump
+
+
+def fail_second(path, data):
+    if path == lib.note_path(pair[1]):
+        raise OSError("file busy")
+    original_dump(path, data)
+
+
+with patch.object(lib, "_dump", side_effect=fail_second):
+    check("批量撤销失败可重试", w.undo() is None and w.undo_stack.undo_label() == "批量替换正文")
+saved = Library(ROOT).load()
+check("前一条正文和缓存同步回滚", all(saved.content(k) == lib.content(k) == "改后" + k for k in pair))
+w.undo()
+check("解除占用后整批恢复", lib.content(article.id) == "下一版" and lib.content(created.id) == "后来写的说明")
+path = lib.note_path(pair[1])
+path.write_bytes("外部修改".encode())
+check("重做不覆盖外部修改", w.redo() is None and path.read_bytes() == "外部修改".encode()
+      and lib.note_path(pair[0]).read_bytes() == lib.content(pair[0]).encode())
+check("回滚成功清理本次临时副本", not list(lib.notes_dir.glob(".undo-*")))
 
 print(f"\n{ok}/{ok + fail} PASS" if not fail else f"\n{ok}/{ok + fail}，{fail} 项失败")
 w.close()

@@ -21,7 +21,8 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from datetime import datetime, timedelta
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -96,22 +97,11 @@ _LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
 def _replace_retry(tmp: Path, target: Path, attempts: int = 6) -> None:
-    """Windows 上杀毒/搜索索引会短暂占用目标文件，替换失败就退避重试。
-
-    自动同步线程与界面线程可能同时保存，各自的临时文件名是唯一的；若对方的
-    ``os.replace`` 先把临时文件搬走了，这里会看到 ``FileNotFoundError``——目标
-    已经是刚写好的同一份内容，当成功处理即可。
-    """
+    """Windows 上文件被短暂占用时重试。每次写入使用独立临时文件，丢失必须报错。"""
     for attempt in range(attempts):
         try:
             os.replace(tmp, target)
             return
-        except FileNotFoundError:
-            if target.is_file():
-                return
-            if attempt == attempts - 1:
-                raise
-            time.sleep(0.05 * (attempt + 1))
         except PermissionError:
             if attempt == attempts - 1:
                 raise
@@ -336,6 +326,25 @@ class Snapshot:
     topics: dict[str, dict] = field(default_factory=dict)
     contents: dict[str, str] = field(default_factory=dict)
 
+    def changes_from(self, other: Snapshot) -> Snapshot:
+        """只保留操作真正改动的字段。新增、删除仍需完整对象。"""
+        def changed_fields(records, previous):
+            result = {}
+            for key, record in records.items():
+                old = previous.get(key, {})
+                values = {k: v for k, v in record.items() if k not in old or old[k] != v}
+                if values:
+                    result[key] = values
+            return result
+
+        notes = changed_fields(self.notes, other.notes)
+        topics = changed_fields(self.topics, other.topics)
+        contents = {nid: body for nid, body in self.contents.items() if body != other.contents.get(nid)}
+        for nid in contents:
+            # 即使只改了正文，也让附件清理能找到相应的引用。
+            notes.setdefault(nid, {})
+        return Snapshot(notes, topics, contents)
+
 
 _NOTE_KEYS = tuple(f.name for f in fields(Note) if f.name != "password_plain")
 _SEARCH_CACHE_BYTES = 16 * 1024 * 1024
@@ -519,50 +528,147 @@ class Library:
                 snap.topics[tid] = topic.to_json()
         return snap
 
-    def restore(self, snap: Snapshot, note_ids=(), topic_ids=()) -> None:
-        """把 snap 里的对象写回去；在 scope 内但快照里没有的，说明当时还不存在 → 删掉。"""
-        for tid in topic_ids:
-            data = snap.topics.get(tid)
-            if data is None:
-                self.topics.pop(tid, None)
+    @staticmethod
+    def _restore_fields(records, ids, target, expected, record_type, rollback):
+        """原位更新已有对象，返回下次反向操作需要的值。"""
+        inverse = {}
+        for key in ids:
+            current = records.get(key)
+            if expected is not None and (current is None) != (key not in expected):
+                raise OSError("记录已在其他操作中变更")
+            if key not in target:
+                if current is not None:
+                    inverse[key] = current.to_json()
+                    rollback.callback(records.__setitem__, key, current)
+                    del records[key]
                 continue
-            data = dict(data)
-            topic = self.topics.get(tid)
-            if topic is None:
-                self.topics[tid] = Topic(**data)
-            else:
-                for key, value in data.items():
-                    setattr(topic, key, value)
-        for nid in note_ids:
-            data = snap.notes.get(nid)
-            if data is None:
-                self.notes.pop(nid, None)
-                self._forget_body(nid)
-                path = self.note_path(nid)
-                if path.exists():
-                    try:
-                        path.unlink()
-                    except OSError:
-                        pass
+            fields = deepcopy(target[key])
+            if current is None:
+                records[key] = record_type(**fields)
+                rollback.callback(records.pop, key)
                 continue
-            data = dict(data)
-            note = self.notes.get(nid)
-            if note is None:
-                self.notes[nid] = Note(**data)
-            else:
-                for key, value in data.items():
-                    setattr(note, key, value)
-            if nid in snap.contents and nid not in self.unreadable:
-                body = snap.contents[nid]
-                if self._content.get(nid) == body and self.note_path(nid).is_file():
+            original = inverse[key] = {}
+            if "password" in fields and fields["password"] != current.password:
+                rollback.callback(setattr, current, "password_plain", current.password_plain)
+                current.password_plain = ""
+            for name, value in fields.items():
+                old = getattr(current, name)
+                original[name] = old
+                if name == "updated_at" and expected is not None and old != expected[key].get(name):
+                    # 移动之后编辑过正文，保留这次编辑的时间。
                     continue
-                self._forget_body(nid)
-                self._content[nid] = body
-                try:
-                    self._dump(self.note_path(nid), body.encode("utf-8"))
-                except OSError:
-                    pass
-        self.save()
+                rollback.callback(setattr, current, name, old)
+                setattr(current, name, value)
+        return inverse
+
+    def _stage_body(self, nid: str, body: str | None, backup: Path, rollback: ExitStack):
+        """暂存一份原件用于回退。None 表示移除，空字符串是有效正文。"""
+        path = self.note_path(nid)
+        if nid in self.unreadable:
+            raise OSError("正文无法读取")
+        if nid not in self.notes:
+            if path.exists() or body is None:
+                raise OSError("目标正文状态已变更，请检查笔记目录")
+            self._dump(path, body.encode("utf-8"))
+            rollback.callback(path.unlink, missing_ok=True)
+            return
+        current = self.content(nid)
+        if body == current:
+            return
+        if self._load_text(path) != current:
+            raise OSError("正文已在外部修改，请重新加载笔记库")
+        original = backup / path.name
+        if body is None:
+            _replace_retry(path, original)
+        else:
+            try:
+                shutil.copyfile(path, original)
+                self._dump(path, body.encode("utf-8"))
+            except Exception:
+                original.unlink(missing_ok=True)
+                raise
+        rollback.callback(_replace_retry, original, path)
+
+    @contextmanager
+    def _restore_bodies(self, bodies, removed, inverse):
+        """索引提交前保留原始文件。回退直接改名，磁盘写满也能恢复密文。"""
+        changed = set(bodies) | removed
+        if not changed:
+            yield
+            return
+        backup = Path(tempfile.mkdtemp(prefix=".undo-", dir=self.notes_dir))
+        try:
+            with ExitStack() as rollback:
+                for nid in sorted(changed):
+                    self._stage_body(nid, bodies.get(nid), backup, rollback)
+                    if nid in self.notes:
+                        inverse.contents[nid] = self.content(nid)
+                yield
+                rollback.pop_all()
+        except Exception:
+            # 二次故障时保留未能归位的文件。
+            if not any(backup.iterdir()):
+                backup.rmdir()
+            raise
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
+        for nid in changed:
+            self._forget_body(nid)
+        self._content.update(bodies)
+
+    def restore(self, snap: Snapshot, note_ids=(), topic_ids=(), *, expected: Snapshot | None = None) -> Snapshot:
+        """按改动范围提交一次索引。成功后返回实际被替换的字段和正文，供反向操作使用。"""
+        note_ids, topic_ids = set(note_ids), set(topic_ids)
+        inverse = Snapshot()
+        if not note_ids and not topic_ids:
+            return inverse
+        deleted_topics = topic_ids - snap.topics.keys()
+        if deleted_topics and any(n.topic_id in deleted_topics and n.id not in note_ids for n in self.notes.values()):
+            raise OSError("主题中还有后来加入的笔记")
+        removed = (note_ids & self.notes.keys()) - snap.notes.keys()
+        bodies = {nid: snap.contents[nid] for nid in note_ids & snap.contents.keys()}
+        with self._restore_bodies(bodies, removed, inverse), ExitStack() as rollback:
+            inverse.topics = self._restore_fields(
+                self.topics, topic_ids, snap.topics, expected.topics if expected else None, Topic, rollback)
+            inverse.notes = self._restore_fields(
+                self.notes, note_ids, snap.notes, expected.notes if expected else None, Note, rollback)
+            self.save()
+            rollback.pop_all()
+        return inverse
+
+    def restore_version(self, note_id: str, data: dict) -> None:
+        """历史正文、标题和类型字段一起提交，成功后才把替换前的版本写入历史。"""
+        note = self.notes[note_id]
+        fields = data.get("fields") or {}
+        if not isinstance(fields, dict):
+            raise ValueError("历史版本字段无效")
+        body = str(data.get("content") or "")
+        stamp = now_iso()
+        values = {
+            "title": str(data.get("title") or "").strip() or None,
+            "description": str(fields.get("description") or ""),
+            "url": fields.get("url") or None,
+            "account": str(fields.get("account") or ""),
+            "password": str(fields.get("password") or ""),
+            "remark": str(fields.get("remark") or ""),
+            "images": list(fields.get("images") or []),
+            "date": dict(fields.get("date") or {}) or None,
+            "updated_at": stamp,
+        }
+        target = Snapshot(notes={note_id: values}, contents={note_id: body})
+        if note.topic_id in self.topics:
+            target.topics[note.topic_id] = {"updated_at": stamp}
+        previous = Note(**note.to_json())
+        old_body = self.content(note_id)
+        self.restore(target, [note_id], target.topics)
+        if old_body and old_body != body:
+            self._capture_history(previous, old_body)
+
+    def _capture_history(self, note: Note, body: str) -> None:
+        try:
+            self.history.capture(note, body)
+        except (OSError, VaultError):
+            pass
 
     # ---------- 查询 ----------
     def _clear_search_cache(self) -> None:
@@ -602,11 +708,7 @@ class Library:
         if old and old != text:
             note = self.notes.get(note_id)
             if note is not None:
-                # 先把「改之前」的那一版留档，再覆盖正文
-                try:
-                    self.history.capture(note, old)
-                except OSError:
-                    pass
+                self._capture_history(note, old)
         self._dump(self.note_path(note_id), text.encode("utf-8"))
         self._forget_body(note_id)
         self._content[note_id] = text

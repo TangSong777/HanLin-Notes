@@ -1,9 +1,10 @@
 """笔记历史版本：留档、限流、恢复、清理。"""
 import shutil
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QDialog
 
 from timodesk.store import Library
 from timodesk.ui.main_window import MainWindow
@@ -88,10 +89,20 @@ win.select_nav("all")
 win.editor.set_note(lib.notes[nid])
 stamps = lib.history.versions(nid)
 old_content = lib.history.read(nid, stamps[0].stamp)["content"]
-win.lib.set_content(nid, old_content)  # 模拟对话框恢复的动作
-win.lib.notes[nid].title = "恢复后的标题"
-win.lib.save()
-check("恢复后正文变回旧版", lib.content(nid) == old_content)
+previous = lib.content(nid)
+with patch("timodesk.ui.main_window.HistoryDialog") as dialog:
+    dialog.return_value.exec_.return_value = QDialog.Accepted
+    dialog.return_value.version_data.return_value = lib.history.read(nid, stamps[0].stamp)
+    with patch.object(lib, "save", side_effect=OSError("index busy")):
+        win.open_history(nid)
+    check("恢复失败保留编辑器、正文和撤销栈", win.editor.edit.toPlainText() == previous
+          and Library(root).load().content(nid) == lib.content(nid) == previous and not win.undo_stack.can_undo())
+    win.open_history(nid)
+check("恢复后正文变回旧版", lib.content(nid) == old_content == win.editor.edit.toPlainText())
+win.undo()
+check("撤销历史恢复同步刷新", win.editor.edit.toPlainText() == previous == Library(root).load().content(nid))
+win.redo()
+check("重做历史恢复同步刷新", win.editor.edit.toPlainText() == old_content == Library(root).load().content(nid))
 
 # ---- 9. 彻底删除时清历史 ----
 has_before = lib.history.count(nid) > 0

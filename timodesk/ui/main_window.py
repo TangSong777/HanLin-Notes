@@ -51,7 +51,8 @@ from ..exporter import (
 )
 from ..secrets import SecretError, current_vault
 from ..settings import Settings
-from ..store import NOTE_TYPES, TYPE_LABELS, Library, Note
+from ..store import NOTE_TYPES, TYPE_LABELS, Library, Note, Snapshot
+from ..vault import VaultError
 from ..undo import Command, UndoStack
 from .dialogs import (
     DuplicatesDialog,
@@ -321,7 +322,7 @@ class MainWindow(QMainWindow):
 
     def data_vault_settings(self):
         """整库加密：把索引和正文都换成密文，或者关掉。"""
-        from ..vault import Vault as DataVault, VaultError
+        from ..vault import Vault as DataVault
 
         data_vault = DataVault(self.lib.root)
         if data_vault.enabled():
@@ -849,8 +850,6 @@ class MainWindow(QMainWindow):
                     label=label,
                     before=before,
                     after=after,
-                    note_ids=ids_n,
-                    topic_ids=ids_t,
                     before_state=before_state,
                     after_state=self._state_of(state_keys),
                     on_change=self._after_undo_change,
@@ -864,7 +863,7 @@ class MainWindow(QMainWindow):
                 out[key] = self.sort_mode
         return out
 
-    def _after_undo_change(self, state: dict):
+    def _after_undo_change(self, state: dict, restored: Snapshot):
         """数据回滚之后让界面跟上：重新排列表、必要时切回列表页。"""
         self._pending_save = None
         if "sort_mode" in state and state["sort_mode"] != self.sort_mode:
@@ -878,25 +877,28 @@ class MainWindow(QMainWindow):
             self.editor.set_note(None)
             self._show_library()
         self._reload_notes(select_id=current.id if current else None, animate=False)
+        if current is not None and self.editor.note is current:
+            fields = restored.notes.get(current.id, {})
+            editor_fields = {"title", "type", "url", "description", "images", "date", "account", "password", "remark"}
+            if current.id in restored.contents or editor_fields.intersection(fields):
+                on_grid = self.workspace.currentWidget() is self.library_page
+                self.editor.set_note(current, focus=False, defer_preview=on_grid)
 
     def undo(self):
-        if not self.save_now():
-            return None
-        label = self.undo_stack.undo()
-        if label:
-            self._toast(f"已撤销：{label}")
-        else:
-            self._toast("没有可以撤销的操作")
-        return label
+        return self._run_undo("撤销", self.undo_stack.undo)
 
     def redo(self):
+        return self._run_undo("重做", self.undo_stack.redo)
+
+    def _run_undo(self, action, apply):
         if not self.save_now():
             return None
-        label = self.undo_stack.redo()
-        if label:
-            self._toast(f"已重做：{label}")
-        else:
-            self._toast("没有可以重做的操作")
+        try:
+            label = apply()
+        except (OSError, VaultError, UnicodeError):
+            self._toast(f"{action}失败，请检查笔记目录和文件状态后重试", 6000)
+            return None
+        self._toast(f"已{action}：{label}" if label else f"没有可以{action}的操作")
         return label
 
     # ---------------- 视图记忆 ----------------
@@ -1486,20 +1488,16 @@ class MainWindow(QMainWindow):
         data = dlg.version_data()
         if not data:
             return
-        with self.undoable("恢复历史版本", note_ids=[note_id]):
-            self.lib.set_content(note_id, str(data.get("content") or ""))
-            note.title = (data.get("title") or "").strip() or None
-            fields = data.get("fields") or {}
-            note.description = str(fields.get("description") or "")
-            note.url = fields.get("url") or None
-            note.account = str(fields.get("account") or "")
-            note.password = str(fields.get("password") or "")
-            note.remark = str(fields.get("remark") or "")
-            note.images = list(fields.get("images") or [])
-            note.date = dict(fields.get("date") or {}) or None
-            self.lib.touch(note_id)
-            self.lib.save()
-        self.editor.set_note(self.lib.notes[note_id])
+        if self.lib.notes.get(note_id) is not note:
+            self._toast("笔记已变更，请重新打开历史版本")
+            return
+        try:
+            with self.undoable("恢复历史版本", note_ids=[note_id], topic_ids=[note.topic_id]):
+                self.lib.restore_version(note_id, data)
+        except (OSError, VaultError, ValueError, TypeError):
+            self._toast("恢复失败，请检查历史版本和笔记目录后重试", 6000)
+            return
+        self.editor.set_note(note, focus=False, defer_preview=self.workspace.currentWidget() is self.library_page)
         self._reload_notes(select_id=note_id)
         self._refresh_item(note_id)
         self._toast("已恢复到这版内容（Ctrl+Z 可撤回）")
