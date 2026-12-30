@@ -64,7 +64,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ..render import TASK_RE, render
+from ..render import TASK_RE, is_task_line, render
 from ..store import date_countdown, TYPE_LABELS, Library, Note
 from ..secrets import SecretError, current_vault
 from .dialogs import VaultDialog, confirm
@@ -378,6 +378,7 @@ class NoteEditor(QWidget):
         self._readonly = False
         self._mode = "split"
         self._preview_stale = False
+        self._todo_marks: dict[int, QTextCursor] = {}
         self._search = DocumentSearch()
         self._find_target = None
         self.setObjectName("NotePaper")
@@ -1104,6 +1105,7 @@ class NoteEditor(QWidget):
         previous_id = self.note.id if self.note else None
         self._preview_timer.stop()
         self._preview_stale = False
+        self._todo_marks.clear()
         self._search.clear()
         if not note or note.id != previous_id or note.type not in ("note", "article"):
             self.find_bar.hide()
@@ -1705,20 +1707,34 @@ class NoteEditor(QWidget):
         """预览里的链接：待办方框就地勾选，其余链接交给系统浏览器。"""
         if url.scheme() == "todo":
             try:
-                self._toggle_todo(int(url.path()))
+                mark = self._todo_marks.get(int(url.path()))
             except (TypeError, ValueError):
-                pass
+                return
+            if mark is None:
+                return
+            # 预览刷新前，编辑器里可能刚刚插入或删除了几行。
+            # 只切换仍指向原方框的选区，删除后不能误改顶上来的那一项。
+            start = mark.selectionStart()
+            block = self.edit.document().findBlock(start)
+            match = TASK_RE.match(block.text())
+            if match and mark.selectionEnd() == start + 1 and start == block.position() + match.start(2):
+                self._toggle_todo(block.blockNumber())
+            else:
+                self.ensure_preview()
             return
         if url.scheme() in ("http", "https", "mailto"):
             QDesktopServices.openUrl(url)
 
     def _toggle_todo(self, lineno: int):
         """把正文第 lineno 行的 [ ] / [x] 翻过来（保留撤销栈）。"""
-        if not self.note or self._readonly or not 0 <= lineno < self.edit.blockCount():
+        if not self.note or self.edit.isReadOnly() or self._readonly or not 0 <= lineno < self.edit.blockCount():
             return
         block = self.edit.document().findBlockByNumber(lineno)
         m = TASK_RE.match(block.text())
         if not m:
+            return
+        if self._preview_stale and not is_task_line(self.edit.toPlainText(), lineno):
+            self.ensure_preview()
             return
         checked = m.group(2).lower() == "x"
         # Qt 的位置按 UTF-16 计数，前面存在 emoji 时也要落到当前行。
@@ -1739,7 +1755,17 @@ class NoteEditor(QWidget):
             return
         scroll = self.preview.verticalScrollBar()
         position = scroll.value()
-        self.preview.setHtml(render(self.edit.toPlainText(), self.lib.root, "开始写点什么……"))
+        task_marks = {}
+        html = render(self.edit.toPlainText(), self.lib.root, task_marks=task_marks)
+        self._todo_marks.clear()
+        document = self.edit.document()
+        for line, column in task_marks.items():
+            block = document.findBlockByNumber(line)
+            mark = QTextCursor(block)
+            mark.setPosition(block.position() + column)
+            mark.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor)
+            self._todo_marks[line] = mark
+        self.preview.setHtml(html)
         self._preview_stale = False
         self._paint_highlight()
         self._refresh_find(self.preview)

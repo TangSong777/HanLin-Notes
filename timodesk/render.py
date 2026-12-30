@@ -17,11 +17,62 @@ _md_lock = threading.Lock()
 _md_instance: markdown.Markdown | None = None
 
 
+class _TableBoundaries(markdown.preprocessors.Preprocessor):
+    """代码和 HTML 提取后，给紧贴正文的顶格表格补上段落边界。"""
+
+    def run(self, lines):
+        table = self.md.parser.blockprocessors["table"]
+        out = []
+        divider = -1
+        for index, line in enumerate(lines):
+            if index == divider:
+                out.append(line)
+                continue
+            has_pipe = "|" in line
+            if divider >= 0 and (not has_pipe or LIST_RE.match(line)):
+                if line:
+                    out.append("")
+                divider = -1
+            if has_pipe and index + 1 < len(lines):
+                separator = lines[index + 1]
+                # 表身的 “| - | - |” 常用作空值。连续两张表要求完整分隔线。
+                if ("|" in separator and ("---" if divider >= 0 else "-") in separator
+                        and not line.startswith((" ", ">")) and not separator.startswith(" ")
+                        and not LIST_RE.match(line) and table.test(None, line + "\n" + separator)):
+                    if out and out[-1]:
+                        out.append("")
+                    divider = index + 1
+            out.append(line)
+        return out
+
+
+class _TaskLists(markdown.treeprocessors.Treeprocessor):
+    """纯待办列表的方框就是项目符号，混合列表和编号仍保留层级。"""
+
+    def run(self, root):
+        for group in root.iter():
+            if group.tag not in ("ul", "ol"):
+                continue
+            tasks = 0
+            for item in group:
+                body = item[0] if len(item) and item[0].tag == "p" else item
+                if body.text or not len(body):
+                    continue
+                link = body[0]
+                if link.tag == "a" and link.get("href", "").startswith("todo:") and link.text in ("☐", "☑"):
+                    link.set("class", "todo")
+                    tasks += 1
+            if group.tag == "ul" and tasks == len(group):
+                group.set("style", "list-style-type:none")
+
+
 def _markdown() -> markdown.Markdown:
     """复用一个 Markdown 实例：每次新建都要重新装配扩展，单次约 4ms。"""
     global _md_instance
     if _md_instance is None:
         _md_instance = markdown.Markdown(extensions=_MD_EXTENSIONS, output_format="html5")
+        _md_instance.preprocessors.register(_TableBoundaries(_md_instance), "table_boundaries", 15)
+        _md_instance.treeprocessors.register(_TaskLists(_md_instance), "task_lists", 15)
     return _md_instance
 
 
@@ -33,34 +84,78 @@ def warm_up() -> None:
     except Exception:  # 预热失败不影响正常渲染
         pass
 
+
 TASK_RE = re.compile(r"^(\s*(?:[-*+]|\d+\.)\s+)\[([ xX])\]\s+", re.M)
-LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
+LIST_RE = re.compile(r"^(\s*)([-*+]|\d+\.)\s+")
+_FENCE = re.compile(r"^(`{3,}|~{3,})[^`~]*$")
+_RAW_CODE = re.compile(r"^ {0,3}<(pre|code)\b[^>]*>", re.I)
 
 
-def _render_tasks(text: str) -> str:
-    """把 - [ ] / - [x] 变成可点击的方框（点击回写原文，和手机上的待办一样）。
-
-    便签里经常是「标题」下一行直接接列表，Markdown 默认认不出来，
-    这里顺手补一个空行。行号始终按原文计算，点击方框才能回到正确的行。
-    """
-    lines = text.split("\n")
-    out = []
+def _list_rows(lines: list[str]):
+    """识别正文清单和缩进子项，跳过围栏和独立的缩进代码。"""
+    fence = None
+    html_end = None
+    parent_indent = -1
+    ordered = False
     for lineno, line in enumerate(lines):
-        m = TASK_RE.match(line)
-        if m:
-            box = "☑" if m.group(2).lower() == "x" else "☐"
-            item = f'{m.group(1)}<a class="todo" href="todo:{lineno}">{box}</a> {line[m.end():]}'
-        else:
-            item = line
-        if (
-            LIST_RE.match(item)
-            and lineno > 0
-            and lines[lineno - 1].strip()
-            and not LIST_RE.match(lines[lineno - 1])
-        ):
-            out.append("")
-        out.append(item)
-    return "\n".join(out)
+        if fence:
+            if line.rstrip() == fence:
+                fence = None
+            continue
+        if html_end:
+            if html_end in line.lower():
+                html_end = None
+            continue
+        raw = _RAW_CODE.match(line)
+        if raw:
+            closing = f"</{raw[1].lower()}>"
+            if closing not in line.lower():
+                html_end = closing
+            parent_indent = -1
+            continue
+        opening = _FENCE.match(line)
+        if opening:
+            fence = opening.group(1)
+            parent_indent = -1
+            continue
+        if not line.strip():
+            continue
+        item = LIST_RE.match(line)
+        if not item:
+            parent_indent = -1
+            continue
+
+        indent = len(item[1].expandtabs(4))
+        if indent > parent_indent + 4:
+            continue
+        numbered = item[2].endswith(".")
+        new_list = parent_indent < 0 or (indent <= parent_indent and ordered != numbered)
+        yield lineno, new_list, TASK_RE.match(line)
+        parent_indent, ordered = indent, numbered
+
+
+def is_task_line(text: str, line: int) -> bool:
+    """点击旧预览时，正文中的待办可能已经被包进代码块。"""
+    for number, _, task in _list_rows(text.split("\n")):
+        if number >= line:
+            return number == line and task is not None
+    return False
+
+
+def _render_tasks(text: str, task_marks: dict[int, int] | None = None) -> str:
+    """按原文行号生成待办链接，保留有序列表的编号。"""
+    lines = text.split("\n")
+    for lineno, new_list, match in _list_rows(lines):
+        line = lines[lineno]
+        if match:
+            if task_marks is not None:
+                task_marks[lineno] = match.start(2)
+            box = "☑" if match.group(2).lower() == "x" else "☐"
+            line = f"{match.group(1)}[{box}](todo:{lineno}) {line[match.end():]}"
+        if new_list and lineno and lines[lineno - 1].strip():
+            line = "\n" + line
+        lines[lineno] = line
+    return "\n".join(lines)
 
 
 def _abs_images(html_text: str, root: Path) -> str:
@@ -107,15 +202,23 @@ th {{ background:{colors['card_soft']}; font-weight:600; }}
 """
 
 
-def render(text: str, root: str | Path, empty_hint: str = "开始写点什么……", *, for_print: bool = False) -> str:
+def render(text: str, root: str | Path, empty_hint: str = "开始写点什么……", *,
+           for_print: bool = False, task_marks: dict[int, int] | None = None) -> str:
     from .ui.theme import C, LIGHT, READING_SIZE
 
     css = _css(LIGHT if for_print else C, 15 if for_print else READING_SIZE)
+    if task_marks is not None:
+        task_marks.clear()
     body = text or ""
     if not body.strip():
         return f'<html><head><style>{css}</style></head><body><p class="empty">{html.escape(empty_hint)}</p></body></html>'
-    body = _render_tasks(body)
+    body = _render_tasks(body, task_marks)
     with _md_lock:
-        inner = _markdown().convert(body)
+        parser = _markdown()
+        try:
+            inner = parser.convert(body)
+        finally:
+            # 复用扩展，但每篇的引用定义和临时 HTML 都止于本次转换。
+            parser.reset()
     inner = _abs_images(inner, Path(root))
     return f"<html><head><meta charset='utf-8'><style>{css}</style></head><body>{inner}</body></html>"
