@@ -3,9 +3,17 @@ from __future__ import annotations
 
 import sys
 
-from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtCore import QPointF, QRectF, Qt, QTranslator
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QComboBox, QProxyStyle, QSpinBox, QStyle, QStyleOptionComboBox, QStyleOptionSpinBox
+from PyQt5.QtWidgets import (
+    QAbstractButton,
+    QComboBox,
+    QProxyStyle,
+    QSpinBox,
+    QStyle,
+    QStyleOptionComboBox,
+    QStyleOptionSpinBox,
+)
 
 LIGHT = {
     "canvas": "#f4efea",
@@ -118,8 +126,36 @@ def is_dark() -> bool:
     return _mode == "dark"
 
 
+class _EditMenuTranslator(QTranslator):
+    """统一单行输入、正文和预览的原生菜单，保留 Qt 的动作和快捷键。"""
+
+    labels = {
+        "&Undo": "撤销(&U)",
+        "&Redo": "重做(&R)",
+        "Cu&t": "剪切(&T)",
+        "&Copy": "复制(&C)",
+        "&Paste": "粘贴(&P)",
+        "Delete": "删除",
+        "Select All": "全选",
+        "Copy &Link Location": "复制链接地址(&L)",
+    }
+
+    def isEmpty(self):  # noqa: N802
+        return False
+
+    def translate(self, context, source_text, disambiguation=None, n=-1):
+        if context in ("QLineEdit", "QWidgetTextControl"):
+            return self.labels.get(source_text)
+        return None
+
+
 class _HanLinStyle(QProxyStyle):
     """为 Qt 自带的箭头和复选框绘制两套主题的状态。"""
+
+    def polish(self, target):
+        if isinstance(target, QAbstractButton) and not target.testAttribute(Qt.WA_SetCursor):
+            target.setCursor(Qt.PointingHandCursor)
+        return super().polish(target)
 
     def drawPrimitive(self, element, option, painter, widget=None):
         if element in (QStyle.PE_IndicatorCheckBox, QStyle.PE_IndicatorItemViewItemCheck):
@@ -208,6 +244,7 @@ def apply_theme(app, mode: str) -> None:
 
     set_mode(mode)
     if not app.property("hanlinStyleInstalled"):
+        app.installTranslator(_EditMenuTranslator(app))
         app.setStyle(_HanLinStyle("Fusion"))
         app.setProperty("hanlinStyleInstalled", True)
     palette = app.style().standardPalette()

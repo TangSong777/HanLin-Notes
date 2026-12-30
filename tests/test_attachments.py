@@ -108,6 +108,7 @@ check("预览的每张本地图片都能由 Qt 读取", loaded == [True] * 7)
 
 mime = QMimeData()
 mime.setImageData(image)
+check("原生粘贴菜单可接收纯图片", win.editor.edit.canInsertFromMimeData(mime))
 win.editor.edit.moveCursor(win.editor.edit.textCursor().End)
 win.editor.edit.insertFromMimeData(mime)
 check("粘贴后尚有草稿", win._pending_save is not None)

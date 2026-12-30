@@ -7,18 +7,18 @@ from unittest.mock import patch
 
 sys.path.insert(0, ".")
 from PyQt5.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
-from PyQt5.QtGui import QColor, QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPainter
+from PyQt5.QtGui import QColor, QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPainter, QTextCursor
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 from timodesk.render import render
 from timodesk.store import Library
 from timodesk.ui.editor import ImageWall
-from timodesk.ui.theme import app_qss
+from timodesk.ui.theme import apply_theme
 from timodesk.ui.widgets import NoteCardDelegate
 
 app = QApplication(sys.argv)
-app.setStyleSheet(app_qss())
+apply_theme(app, "light")
 
 ok = total = 0
 
@@ -173,6 +173,40 @@ check("临时反馈到期不清空只读状态", "只读" in ed.save_state.text(
 lib.restore_note(g.id)
 ed.set_note(g)
 check("恢复后能再次拖动和操作", ed.wall.dragEnabled() and ed.wall.viewport().acceptDrops() and ed.btn_pin.isEnabled())
+
+copied = QMimeData()
+copied.setUrls(mime.urls())
+app.clipboard().setMimeData(copied)
+before = len(g.images)
+QTest.keyClick(ed.wall, Qt.Key_V, Qt.ControlModifier)
+check("图片墙粘贴多个原文件", len(g.images) == before + 2 and all(
+    lib.attachment_abspath(rel).read_bytes() == Path(src).read_bytes()
+    for rel, src in zip(g.images[-2:], srcs)))
+
+# 正文拖入点与原来选中的文字位于两个不同的段落。
+body = "开头\n正文段落\n保留选区"
+ed.set_note(lib.add_note(t.id, "note", body))
+app.processEvents()
+editor = ed.edit
+cursor = editor.textCursor()
+cursor.setPosition(body.index("段落"))
+point = editor.cursorRect(cursor).center()
+cursor.setPosition(body.index("保留"))
+cursor.movePosition(QTextCursor.End, QTextCursor.KeepAnchor)
+editor.setTextCursor(cursor)
+for event in (QDragEnterEvent(point, *actions), QDragMoveEvent(point, *actions), QDropEvent(QPointF(point), *actions)):
+    QApplication.sendEvent(editor.viewport(), event)
+inserted = editor.toPlainText()
+check("按落点插图并保留原选区文字", inserted.startswith("开头\n正文\n![图片]") and inserted.count("![图片]") == 2
+      and inserted.endswith("\n段落\n保留选区") and event.dropAction() == Qt.CopyAction)
+editor.undo()
+check("一次撤销整批图片", editor.toPlainText() == body)
+move = QDragEnterEvent(point, Qt.MoveAction, mime, Qt.LeftButton, Qt.NoModifier)
+QApplication.sendEvent(editor.viewport(), move)
+check("外部图片仅允许复制", not move.isAccepted())
+QTest.keyClick(editor, Qt.Key_V, Qt.ControlModifier)
+check("复制本地图片后粘贴在正文中", editor.toPlainText().count("![图片]") == 2)
+app.clipboard().clear()
 
 for p in srcs:
     Path(p).unlink(missing_ok=True)

@@ -81,8 +81,10 @@ from .widgets import AutoFadeScrollBar, human_time
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 
 
-def _image_paths(event) -> list[str]:
-    paths = (url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile())
+def _image_paths(source) -> list[str]:
+    if not source or not source.hasUrls():
+        return []
+    paths = (url.toLocalFile() for url in source.urls() if url.isLocalFile())
     return [path for path in paths if Path(path).suffix.lower() in IMAGE_EXTS]
 
 
@@ -113,7 +115,7 @@ class ImageWall(QListWidget):
             event.ignore()
         elif self._is_self_drag(event):
             event.acceptProposedAction()
-        elif _image_paths(event) and event.possibleActions() & Qt.CopyAction:
+        elif _image_paths(event.mimeData()) and event.possibleActions() & Qt.CopyAction:
             event.setDropAction(Qt.CopyAction)
             event.accept()
         else:
@@ -154,7 +156,7 @@ class ImageWall(QListWidget):
             return
         self._accept_drag(e)
         if e.isAccepted():
-            self.filesDropped.emit(_image_paths(e))
+            self.filesDropped.emit(_image_paths(e.mimeData()))
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.selectedItems():
@@ -170,7 +172,7 @@ class ImageWall(QListWidget):
 class MarkdownEdit(QPlainTextEdit):
     """正文编辑框只接收支持的图片，其他内容交给原生文本框。"""
 
-    imagesDropped = pyqtSignal(list)
+    imageFilesAdded = pyqtSignal(list)
     imagePasted = pyqtSignal(QImage)
 
     def __init__(self, placeholder: str = "", parent=None):
@@ -180,8 +182,24 @@ class MarkdownEdit(QPlainTextEdit):
         self.setTabChangesFocus(True)
         self.setFont(reading_font(self.font(), reading_size()))
 
+    def _accepts_images(self, source) -> bool:
+        if not source:
+            return False
+        if source.hasImage() and self.receivers(self.imagePasted):
+            return True
+        return bool(self.receivers(self.imageFilesAdded) and _image_paths(source))
+
+    def canInsertFromMimeData(self, source):  # noqa: N802
+        if self.isReadOnly() or not source:
+            return False
+        return self._accepts_images(source) or super().canInsertFromMimeData(source)
+
     def insertFromMimeData(self, source):  # noqa: N802
-        if self.isReadOnly():
+        if self.isReadOnly() or not source:
+            return
+        files = _image_paths(source)
+        if files and self.receivers(self.imageFilesAdded):
+            self.imageFilesAdded.emit(files)
             return
         if source.hasImage() and self.receivers(self.imagePasted):
             image = source.imageData()
@@ -192,21 +210,26 @@ class MarkdownEdit(QPlainTextEdit):
                 return
         super().insertFromMimeData(source)
 
-    def dragEnterEvent(self, e):  # noqa: N802
-        if not self.isReadOnly() and self.receivers(self.imagesDropped) and _image_paths(e):
-            e.setDropAction(Qt.CopyAction)
-            e.accept()
+    def _handle_drag(self, event, native_event):
+        if not self._accepts_images(event.mimeData()):
+            native_event(event)
             return
-        super().dragEnterEvent(e)
+        if self.isReadOnly() or not event.possibleActions() & Qt.CopyAction:
+            event.ignore()
+            return
+        # 让 Qt 自己绘制拖动光标并定位插入点，外部图片只允许复制。
+        native_event(event)
+        if event.isAccepted():
+            event.setDropAction(Qt.CopyAction)
+
+    def dragEnterEvent(self, e):  # noqa: N802
+        self._handle_drag(e, super().dragEnterEvent)
+
+    def dragMoveEvent(self, e):  # noqa: N802
+        self._handle_drag(e, super().dragMoveEvent)
 
     def dropEvent(self, e):  # noqa: N802
-        files = _image_paths(e)
-        if files and self.receivers(self.imagesDropped) and not self.isReadOnly():
-            self.imagesDropped.emit(files)
-            e.setDropAction(Qt.CopyAction)
-            e.accept()
-            return
-        super().dropEvent(e)
+        self._handle_drag(e, super().dropEvent)
 
 
 class _ImageCanvas(QLabel):
@@ -574,7 +597,7 @@ class NoteEditor(QWidget):
         self.edit.document().contentsChange.connect(
             lambda pos, removed, added: self._search.edited(self.edit, pos, removed, added))
         self.edit.textChanged.connect(self._on_text_changed)
-        self.edit.imagesDropped.connect(self._add_images_from_files)
+        self.edit.imageFilesAdded.connect(self._add_images_from_files)
         self.edit.imagePasted.connect(self._paste_image)
         self.edit_panel = self._text_panel(self.edit, "Markdown", "SourceSheet")
         self.preview = QTextBrowser(objectName="Preview")
@@ -1470,9 +1493,25 @@ class NoteEditor(QWidget):
 
     def _wall_menu(self, pos):
         item = self.wall.itemAt(pos)
-        if not item or not self.note:
+        note = self.note
+        if not note or note.type != "gallery":
             return
         menu = QMenu()
+        if not item:
+            if self._readonly:
+                return
+            add = menu.addAction("添加图片…")
+            paste = menu.addAction("粘贴图片\tCtrl+V")
+            source = QApplication.clipboard().mimeData()
+            paste.setEnabled(bool(source and (source.hasImage() or _image_paths(source))))
+            action = menu.exec_(self.wall.viewport().mapToGlobal(pos))
+            if self.note is note and not self._readonly:
+                if action is add:
+                    self._pick_images()
+                elif action is paste:
+                    self._paste_wall_image()
+            return
+
         a_view = menu.addAction("查看大图")
         a_save = menu.addAction("图片另存为…")
         a_copy = menu.addAction("复制图片")
@@ -1482,7 +1521,7 @@ class NoteEditor(QWidget):
             a_remove = menu.addAction("移除这张图片")
         index = QPersistentModelIndex(self.wall.indexAt(pos))
         act = menu.exec_(self.wall.viewport().mapToGlobal(pos))
-        if not act or not index.isValid():
+        if not act or self.note is not note or not index.isValid():
             return
         if act is a_view:
             self._open_viewer(item)
@@ -1552,8 +1591,14 @@ class NoteEditor(QWidget):
         return False
 
     def _paste_wall_image(self):
-        if not self._readonly and self.note and self.note.type == "gallery":
-            self._paste_image(QApplication.clipboard().image())
+        if self._readonly or not self.note or self.note.type != "gallery":
+            return
+        clipboard = QApplication.clipboard()
+        files = _image_paths(clipboard.mimeData())
+        if files:
+            self._add_images_from_files(files)
+        else:
+            self._paste_image(clipboard.image())
 
     def _paste_image(self, image: QImage):
         if self._readonly or not self.note:
