@@ -19,6 +19,7 @@ from pathlib import Path
 from PyQt5.QtCore import (
     QEvent,
     QRectF,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -35,7 +36,6 @@ from PyQt5.QtGui import (
     QPixmap,
     QTextCharFormat,
     QTextCursor,
-    QTextDocument,
 )
 from PyQt5.QtWidgets import (
     QApplication,
@@ -68,6 +68,7 @@ from ..render import TASK_RE, render
 from ..store import date_countdown, TYPE_LABELS, Library, Note
 from ..secrets import SecretError, current_vault
 from .dialogs import VaultDialog, confirm
+from .document_search import DocumentSearch
 from .dialogs import error as dlg_error
 from .theme import C, ChoiceBox, NOTE_COLORS, color_icon, reading_font, reading_size
 from .thumbnails import file_revision, rounded_thumbnail
@@ -377,10 +378,8 @@ class NoteEditor(QWidget):
         self._readonly = False
         self._mode = "split"
         self._preview_stale = False
-        self._find_cache_field = None
-        self._find_cache_revision = None
-        self._find_cache_text = ""
-        self._find_cache_counts = {}
+        self._search = DocumentSearch()
+        self._find_target = None
         self.setObjectName("NotePaper")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self._build_ui()
@@ -595,25 +594,34 @@ class NoteEditor(QWidget):
         find.setContentsMargins(16, 5, 15, 5)
         find.setSpacing(6)
         find.addStretch(1)
+        self.find_scope = QLabel(objectName="FindScope")
+        find.addWidget(self.find_scope)
         self.find_edit = QLineEdit()
-        self.find_edit.setPlaceholderText("在笔记中查找…")
-        self.find_edit.setFixedWidth(220)
-        self.find_edit.textChanged.connect(lambda _t: self._find_step(forward=True, restart=True))
-        self.find_edit.returnPressed.connect(lambda: self._find_step(forward=True))
-        find.addWidget(self.find_edit)
+        self.find_edit.setMaximumWidth(260)
+        self.find_edit.setClearButtonEnabled(True)
+        self.find_edit.textChanged.connect(lambda _: self._find_step(restart=True))
+        self.find_edit.returnPressed.connect(self._find_step)
+        find.addWidget(self.find_edit, 1)
         self.find_count = QLabel(objectName="FindCount")
+        self.find_count.setAlignment(Qt.AlignCenter)
+        self.find_count.setMinimumWidth(52)
         find.addWidget(self.find_count)
-        for text, tip, forward in (("↑", "上一个 Shift+Enter", False), ("↓", "下一个 Enter", True)):
-            button = QToolButton()
-            button.setText(text)
-            button.setToolTip(tip)
-            button.clicked.connect(lambda _=False, f=forward: self._find_step(forward=f))
-            find.addWidget(button)
-        close = QToolButton()
-        close.setText("✕")
-        close.setToolTip("关闭 Esc")
-        close.clicked.connect(self.hide_find)
-        find.addWidget(close)
+
+        def button(icon, title, callback):
+            control = QToolButton()
+            control.setAccessibleName(title)
+            control.setToolTip(title)
+            control.setCursor(Qt.PointingHandCursor)
+            control.setIconSize(QSize(16, 16))
+            control.clicked.connect(lambda _: callback())
+            self._toolbar_icons[icon] = control
+            find.addWidget(control)
+            return control
+
+        self.find_previous = button("chevron-up", "上一处  Shift+Enter", lambda: self._find_step(False))
+        self.find_next = button("chevron", "下一处  Enter", self._find_step)
+        button("close", "关闭查找  Esc", self.hide_find)
+        self._show_match_count(0)
 
     def _setup_shortcuts(self):
         def add(seq, fn, ctx=Qt.WidgetShortcut):
@@ -629,72 +637,79 @@ class NoteEditor(QWidget):
         add("Ctrl+Shift+T", lambda: self._prefix("- [ ] "))
         add("Ctrl+Shift+1", lambda: self._prefix("# "))
         add("Ctrl+Shift+2", lambda: self._prefix("## "))
-        esc = QShortcut(QKeySequence(Qt.Key_Escape), self.find_edit)
-        esc.setContext(Qt.WidgetShortcut)
+        for key in ("Shift+Return", "Shift+Enter"):
+            up = QShortcut(QKeySequence(key), self.find_edit)
+            up.setContext(Qt.WidgetShortcut)
+            up.activated.connect(lambda: self._find_step(False))
+        esc = QShortcut(QKeySequence(Qt.Key_Escape), self.find_bar)
+        esc.setContext(Qt.WidgetWithChildrenShortcut)
         esc.activated.connect(self.hide_find)
-        up = QShortcut(QKeySequence("Shift+Return"), self.find_edit)
-        up.setContext(Qt.WidgetShortcut)
-        up.activated.connect(lambda: self._find_step(forward=False))
+        for key, forward in (("F3", True), ("Shift+F3", False)):
+            shortcut = QShortcut(QKeySequence(key), self.page_text)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(lambda f=forward: self._navigate_find(f))
+
+    def _navigate_find(self, forward):
+        if self.find_bar.isVisible():
+            self._find_step(forward)
+        else:
+            self.show_find()
+
+    def _set_find_target(self, field):
+        if field is not self._find_target:
+            self._search.clear_selection()
+        self._find_target = field
+        label = "在预览中查找" if field is self.preview else "在正文中查找"
+        self.find_scope.setText("预览" if field is self.preview else "正文")
+        self.find_scope.setVisible(self._mode == "split")
+        self.find_edit.setPlaceholderText("查找…" if self._mode == "split" else label + "…")
+        self.find_edit.setAccessibleName(label)
 
     def show_find(self):
-        self.find_bar.setVisible(True)
+        if not self.note or self.note.type not in ("note", "article"):
+            return
         field = self.preview if self._mode == "preview" else self.edit
+        if self._mode == "split":
+            if self.preview.hasFocus():
+                field = self.preview
+            elif self.find_bar.isVisible() and not self.edit.hasFocus():
+                field = self._find_target
+        self._set_find_target(field)
+        if field is self.preview:
+            self.ensure_preview()
         text = field.textCursor().selectedText()
-        if text and "\n" not in text:
-            self.find_edit.setText(text)
+        self.find_bar.show()
+        if text and not any(ch in text for ch in "\n\r\u2028\u2029"):
+            with QSignalBlocker(self.find_edit):
+                self.find_edit.setText(text)
         self.find_edit.setFocus()
         self.find_edit.selectAll()
-        self._find_step(forward=True, restart=True)
+        self._find_step(navigate=False)
 
     def hide_find(self):
-        self.find_bar.setVisible(False)
-        (self.preview if self._mode == "preview" else self.edit).setFocus()
+        self.find_bar.hide()
+        self._search.clear()
+        self._find_target.setFocus()
 
-    def _find_step(self, forward: bool = True, restart: bool = False):
+    def _show_match_count(self, total):
+        label = f"{total} 处" if total else "无匹配"
+        self.find_count.setText(label if self.find_edit.text() else "")
+        self.find_previous.setEnabled(total > 0)
+        self.find_next.setEnabled(total > 0)
+
+    def _find_step(self, forward: bool = True, restart: bool = False, *, navigate: bool = True):
+        if self.find_bar.isHidden():
+            return
+        field = self._find_target
         needle = self.find_edit.text()
-        if not needle:
-            self.find_count.setText("")
-            return
-        field = self.preview if self._mode == "preview" else self.edit
-        text = self._find_plain_text(field)
-        if needle not in self._find_cache_counts:
-            self._find_cache_counts[needle] = text.count(needle)
-            if len(self._find_cache_counts) > 16:
-                self._find_cache_counts.pop(next(iter(self._find_cache_counts)))
-        total = self._find_cache_counts[needle]
-        self.find_count.setText(f"{total} 处" if total else "无匹配")
-        if not total:
-            return
-        flags = QTextDocument.FindFlags()
-        if not forward:
-            flags |= QTextDocument.FindBackward
-        if restart:
-            cur = field.textCursor()
-            cur.movePosition(QTextCursor.Start if forward else QTextCursor.End)
-            field.setTextCursor(cur)
-        if not field.find(needle, flags):
-            cur = field.textCursor()
-            cur.movePosition(QTextCursor.Start if forward else QTextCursor.End)
-            field.setTextCursor(cur)
-            field.find(needle, flags)
+        total = self._search.find(field, needle, forward=forward, restart=restart, navigate=navigate)
+        self._show_match_count(total)
+        if restart and not total:
+            self._search.clear_selection()
 
-    def _find_plain_text(self, field):
-        """Reuse the plain-text conversion while navigating one document.
-
-        QTextEdit.find() keeps the cursor position, but converting a large
-        document with toPlainText() for every direction key was still an
-        avoidable full-document allocation. Qt increments the document
-        revision for edits and HTML preview rebuilds, so that revision is the
-        invalidation boundary for this small cache.
-        """
-        document = field.document()
-        revision = document.revision()
-        if self._find_cache_field is not field or self._find_cache_revision != revision:
-            self._find_cache_field = field
-            self._find_cache_revision = revision
-            self._find_cache_text = field.toPlainText()
-            self._find_cache_counts.clear()
-        return self._find_cache_text
+    def _refresh_find(self, field):
+        if not self.find_bar.isHidden() and field is self._find_target:
+            self._find_step(navigate=False)
 
     @staticmethod
     def _field_card(title: str):
@@ -1086,10 +1101,12 @@ class NoteEditor(QWidget):
         previous_id = self.note.id if self.note else None
         self._preview_timer.stop()
         self._preview_stale = False
-        self._find_cache_field = None
-        self._find_cache_revision = None
-        self._find_cache_text = ""
-        self._find_cache_counts.clear()
+        self._search.clear()
+        if not note or note.id != previous_id or note.type not in ("note", "article"):
+            self.find_bar.hide()
+            self.find_edit.clear()
+            self._show_match_count(0)
+            self._find_target = None
         self.note = note
         self._loading = True
         if note is None:
@@ -1130,6 +1147,7 @@ class NoteEditor(QWidget):
             self.edit.blockSignals(True)
             self.edit.setPlainText(content)
             self.edit.blockSignals(False)
+            self._refresh_find(self.edit)
             self._preview_stale = True
             if note.id != previous_id:
                 self.preview.verticalScrollBar().setValue(0)
@@ -1265,6 +1283,7 @@ class NoteEditor(QWidget):
 
     def _on_text_changed(self):
         self._emit(body_changed=True)
+        self._refresh_find(self.edit)
         self._preview_stale = True
         if self.preview.isVisible():
             self._preview_timer.start()
@@ -1720,6 +1739,7 @@ class NoteEditor(QWidget):
         self.preview.setHtml(render(self.edit.toPlainText(), self.lib.root, "开始写点什么……"))
         self._preview_stale = False
         self._paint_highlight()
+        self._refresh_find(self.preview)
         scroll.setValue(position)
 
     def _paint_highlight(self):
@@ -1764,14 +1784,20 @@ class NoteEditor(QWidget):
         self.edit_panel.setVisible(mode != "preview")
         self.preview_panel.setVisible(mode != "edit")
         self.format_tools.setVisible(mode != "preview")
-        if mode == "preview":
-            self.find_bar.hide()
-        elif mode == "split" and previous != mode:
+        if mode == "split" and previous != mode:
             self.splitter.setSizes([1, 1])
         if mode == "edit":
             self._preview_timer.stop()
         else:
             self.ensure_preview()
+        if not self.find_bar.isHidden():
+            target = self._find_target
+            if mode != "split":
+                target = self.preview if mode == "preview" else self.edit
+            switched = target is not self._find_target
+            self._set_find_target(target)
+            if switched:
+                self._find_step(restart=True)
         if focus:
             if previous == "edit" and mode != "edit":
                 fade_in(self.preview_panel, FAST, 0.72)

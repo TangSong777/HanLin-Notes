@@ -464,7 +464,7 @@ QTextBrowser#Preview {{ background: {C['card']}; }}
 QFrame#FindBar {{ background: {C['paper_alt']}; border-bottom: 1px solid {C['line']}; }}
 QFrame#FindBar QLineEdit {{ padding: 4px 9px; }}
 QFrame#FindBar QToolButton {{ padding: 3px 6px; }}
-#FindCount {{ color: {C['muted']}; font-size: {int(11 * s)}px; }}
+#FindCount, #FindScope {{ color: {C['muted']}; font-size: {int(11 * s)}px; }}
 QLabel#FieldLabel {{ color: {C['muted']}; font-size: {int(12 * s)}px; }}
 
 QFrame#FieldCard, QFrame#DateHero, QFrame#SettingsGroup {{
