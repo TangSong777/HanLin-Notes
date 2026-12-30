@@ -558,6 +558,8 @@ class NoteEditor(QWidget):
 
         self.edit = MarkdownEdit("开始写点什么……")
         self._source_wheel = SmoothWheel(self.edit, wheel_scale=0.5, wheel_duration=175)
+        self.edit.document().contentsChange.connect(
+            lambda pos, removed, added: self._search.edited(self.edit, pos, removed, added))
         self.edit.textChanged.connect(self._on_text_changed)
         self.edit.imageDropped.connect(self._insert_image_file)
         self.edit_panel = self._text_panel(self.edit, "Markdown", "SourceSheet")
@@ -689,7 +691,8 @@ class NoteEditor(QWidget):
     def hide_find(self):
         self.find_bar.hide()
         self._search.clear()
-        self._find_target.setFocus()
+        if self._find_target is not None:
+            self._find_target.setFocus()
 
     def _show_match_count(self, total):
         label = f"{total} 处" if total else "无匹配"

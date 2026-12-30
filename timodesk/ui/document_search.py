@@ -19,6 +19,7 @@ class DocumentSearch:
         self._surrogates = ()
         self._offsets = {}
         self._size = 0
+        self._unchanged = None
         self._selection = None
 
     def clear_selection(self):
@@ -33,9 +34,52 @@ class DocumentSearch:
             cursor.clearSelection()
             field.setTextCursor(cursor)
 
+    def edited(self, field, position, removed, added):
+        """Track the untouched ends of the indexed text in Qt coordinates."""
+        if self.field is not field or not (removed or added):
+            return
+        document = field.document()
+        end = document.characterCount() - 1
+        if position + added > end or (position == 0 and added == end):
+            # Whole-document replacements can include Qt's final separator.
+            self.clear()
+            return
+        prefix = position
+        suffix = end - position - added
+        if self._unchanged is not None:
+            before, after = self._unchanged
+            prefix, suffix = min(prefix, before), min(suffix, after)
+        self._unchanged = prefix, suffix
+        self.revision = document.revision()
+        self._selection = None
+
+    def _edited_count(self, needle):
+        # Expand to whole paragraphs so an edit cannot change the phase of
+        # non-overlapping matches (e.g. "aa" in "aaaaa") outside the window.
+        document = self.field.document()
+        prefix, suffix = self._unchanged
+        end = document.characterCount() - 1
+        start, stop = prefix, end - suffix
+        if len(needle) > 1:
+            start = document.findBlock(start).position()
+            last = document.findBlock(stop)
+            stop = last.position() + last.length() - 1
+
+        positions = self._offsets[needle]
+        convert = self._qt_offset if self._surrogates else None
+        old_stop = len(self.text) + len(self._surrogates) - (end - stop)
+        left = bisect_left(positions, start, key=convert)
+        right = bisect_left(positions, old_stop, key=convert)
+        cursor = QTextCursor(document)
+        cursor.setPosition(start)
+        cursor.setPosition(stop, QTextCursor.KeepAnchor)
+        changed = cursor.selection().toPlainText()
+        matches = re.finditer(re.escape(needle), changed, re.IGNORECASE)
+        return left + sum(1 for _ in matches) + len(positions) - right
+
     def _positions(self, field, needle):
         revision = field.document().revision()
-        if self.field is not field or self.revision != revision:
+        if self.field is not field or self.revision != revision or self._unchanged is not None:
             self.clear()
             self.field = field
             self.revision = revision
@@ -64,6 +108,10 @@ class DocumentSearch:
     def find(self, field, needle, *, forward=True, restart=False, navigate=True):
         if not needle:
             return 0
+        if (not navigate and self._unchanged is not None and self.field is field
+                and self.revision == field.document().revision() and needle in self._offsets
+                and "\n" not in needle):
+            return self._edited_count(needle)
         positions = self._positions(field, needle)
         if positions and navigate:
             convert = self._qt_offset if self._surrogates else None

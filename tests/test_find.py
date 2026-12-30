@@ -38,6 +38,7 @@ def check(name, cond):
     print(("  PASS " if cond else "  FAIL ") + name)
 
 
+ed.hide_find()
 # 1. 默认隐藏
 check("查找条默认隐藏", not ed.find_bar.isVisible())
 
@@ -151,6 +152,31 @@ QTest.keyClick(ed.find_edit, Qt.Key_Escape)
 ed.edit.selectAll()
 ed.show_find()
 check("跨段落选区不带入单行查找框", not ed.find_edit.text())
+ed.hide_find()
+
+ed.edit.setPlainText("🙂aaaaa\nAa\n😄aaaa")
+ed.show_find()
+ed.find_edit.setText("aa")
+snapshot = ed._search.text
+ed.edit.moveCursor(ed.edit.textCursor().End)
+ed.edit.insertPlainText("A")
+ed.edit.insertPlainText("a")
+check("同一段连续输入按不重叠匹配计数", ed.find_count.text() == "6 处" and ed._search.text is snapshot)
+ed.edit.moveCursor(ed.edit.textCursor().Start)
+ed.edit.insertPlainText("😄Aa\n")
+check("文首插入含表情的新段落后即时计数", ed.find_count.text() == "7 处")
+ed.edit.undo()
+check("跨段撤销后计数", ed.find_count.text() == "6 处")
+ed._find_step(restart=True)
+check("修改后重新定位跳过表情", ed.edit.textCursor().selectionStart() == 2
+      and ed.edit.textCursor().selectedText() == "aa")
+ed.edit.setPlainText("a\na")
+ed.edit.moveCursor(ed.edit.textCursor().Start)
+ed.edit.moveCursor(ed.edit.textCursor().EndOfBlock)
+ed.edit.textCursor().deleteChar()
+check("删除换行产生新匹配", ed.find_count.text() == "1 处")
+ed.edit.undo()
+check("恢复换行拆开匹配", ed.find_count.text() == "无匹配")
 ed.hide_find()
 
 ed.edit.setPlainText("**标题**\n\n正文含有 **记号**。")
