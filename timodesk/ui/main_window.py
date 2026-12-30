@@ -642,7 +642,7 @@ class MainWindow(QMainWindow):
         crumbs.addWidget(self.document_topic, 1)
         column.addLayout(crumbs)
 
-        self.editor = NoteEditor(self.lib)
+        self.editor = NoteEditor(self.lib, apply_action=self._bulk_apply)
         self.editor.find_shortcut.setEnabled(False)
         self.editor.contentChanged.connect(self._on_content_changed)
         self.editor.metaChanged.connect(self._on_meta_changed)
@@ -876,7 +876,7 @@ class MainWindow(QMainWindow):
         if current is not None and current.id not in self.lib.notes:
             self.editor.set_note(None)
             self._show_library()
-        self._reload_notes(select_id=current.id if current else None, animate=False)
+        self._reload_notes(select_id=current.id if current else None, animate=False, preserve_scroll=True)
         if current is not None and self.editor.note is current:
             fields = restored.notes.get(current.id, {})
             editor_fields = {"title", "type", "url", "description", "images", "date", "account", "password", "remark"}
@@ -1069,6 +1069,9 @@ class MainWindow(QMainWindow):
         a_archive = menu.addAction("取消归档主题" if topic.state == "archived" else "归档主题")
         a_delete = menu.addAction("删除主题")
         act = menu.exec_(self.topic_list.mapToGlobal(pos))
+        menu.deleteLater()
+        if self.lib.topics.get(topic.id) is not topic:
+            return
         if act is a_new:
             self.new_note(topic_id=topic.id)
         elif act is a_archive:
@@ -1132,6 +1135,7 @@ class MainWindow(QMainWindow):
             action.setData(mode)
             group.addAction(action)
         act = menu.exec_(pos)
+        menu.deleteLater()
         if act is a_name:
             self.sort_topics("name")
         elif act is a_count:
@@ -1303,6 +1307,9 @@ class MainWindow(QMainWindow):
             self.btn_sort.setToolTip("全部笔记按创建时间倒序排列")
 
         self._pending_reveal = None
+        selected = self.note_list.selectedItems() if preserve_scroll else []
+        keep_selection = len(selected) > 1 or self.selection_button.isChecked()
+        checked = {item.data(Qt.UserRole) for item in selected} if keep_selection else set()
         self.note_list.blockSignals(True)
         self.note_list.setUpdatesEnabled(False)
         try:
@@ -1312,6 +1319,8 @@ class MainWindow(QMainWindow):
                 it = QListWidgetItem(title or n.display_title(self.lib.content(n.id)))
                 it.setData(Qt.UserRole, n.id)
                 self.note_list.addItem(it)
+                if n.id in checked:
+                    it.setSelected(True)
         finally:
             self.note_list.setUpdatesEnabled(True)
             self.note_list.blockSignals(False)
@@ -1341,7 +1350,10 @@ class MainWindow(QMainWindow):
 
         if found >= 0:
             self.note_list.blockSignals(True)
-            self._set_grid_row(found)
+            if checked:
+                self.note_list.setCurrentRow(found, QItemSelectionModel.NoUpdate)
+            else:
+                self._set_grid_row(found)
             self.note_list.blockSignals(False)
             if select_id:
                 self._smooth_scroll_to(found)
@@ -1511,23 +1523,19 @@ class MainWindow(QMainWindow):
         a_open = menu.addAction("打开笔记") if on_grid else None
         if on_grid:
             menu.addSeparator()
-        a_pin = menu.addAction("取消置顶" if note.pinned_at else "置顶")
-        color_menu = menu.addMenu("颜色标记")
-        for name, col in NOTE_COLORS:
-            act = color_menu.addAction(color_icon(col), name)
-            act.setData(col)
-            if col == note.color:
-                act.setCheckable(True)
-                act.setChecked(True)
+        pinned, archived = bool(note.pinned_at), note.state == "archived"
+        a_pin = menu.addAction("取消置顶" if pinned else "置顶")
+        color_menu = self._color_menu(menu, [note])
         menu.addSeparator()
-        a_arch = menu.addAction("取消归档" if note.state == "archived" else "归档")
+        a_arch = menu.addAction("取消归档" if archived else "归档")
         topic = self.lib.topics.get(note.topic_id)
         if topic and topic.state == "archived":
             a_arch.setText("随主题归档")
             a_arch.setEnabled(False)
         move_menu = menu.addMenu("移动到主题")
         if note.state == "trash":
-            move_menu.menuAction().setVisible(False)
+            for action in (a_pin, a_arch, color_menu.menuAction(), move_menu.menuAction()):
+                action.setVisible(False)
         else:
             for t in (t for t in self._move_targets() if t.id != note.topic_id):
                 act = move_menu.addAction(self._move_label(t))
@@ -1545,7 +1553,8 @@ class MainWindow(QMainWindow):
         else:
             a_del = menu.addAction("删除到回收站")
         act = menu.exec_(pos)
-        if act is None:
+        menu.deleteLater()
+        if act is None or self.lib.notes.get(nid) is not note or not act.isEnabled():
             return
         if act is a_open:
             for row in range(self.note_list.count()):
@@ -1581,37 +1590,33 @@ class MainWindow(QMainWindow):
             self._bulk_apply([nid], "move", act.data())
             return
 
-        # 剩下都是写操作：统一包进撤销栈
         if act is a_pin:
-            label = "取消置顶" if note.pinned_at else "置顶"
+            self._bulk_apply([nid], "unpin" if pinned else "pin")
         elif act is a_arch:
-            label = "取消归档" if note.state == "archived" else "归档"
+            self._bulk_apply([nid], "unarchive" if archived else "archive")
         elif act is a_restore:
-            label = "从回收站恢复"
+            self._bulk_apply([nid], "restore")
+        elif act.parent() is color_menu:
+            self._bulk_apply([nid], "color", act.data())
         elif act is a_dup:
-            label = "复制笔记"
-        elif act is not None and act.parent() is color_menu:
-            label = "颜色标记"
-        else:
-            return
-        with self.undoable(label, note_ids=[nid]) as scope:
-            if act is a_pin:
-                self.lib.toggle_pin(nid)
-            elif act is a_arch:
-                self.lib.archive_note(nid, note.state != "archived")
-            elif act is a_dup:
+            with self.undoable("复制笔记") as scope:
                 copy = self.lib.add_note(note.topic_id, note.type, self.lib.content(nid), note.title)
                 copy.url, copy.account, copy.password, copy.remark = note.url, note.account, note.password, note.remark
                 copy.date, copy.images, copy.description = note.date, list(note.images), note.description
                 scope.notes.add(copy.id)
-            elif act is a_restore:
-                self.lib.restore_note(nid)
-            elif act.parent() is color_menu:
-                self.lib.toggle_color(nid, act.data())
-            if act is a_dup:
                 self.lib.save()
-        self.refresh_topics()
-        self._reload_notes(animate=act is a_dup, preserve_scroll=act is not a_dup)
+            self.refresh_topics()
+            self._reload_notes(animate=True)
+
+    def _color_menu(self, menu, notes):
+        colors = menu.addMenu("颜色标记")
+        selected = {note.color for note in notes}
+        for name, col in NOTE_COLORS:
+            action = colors.addAction(color_icon(col), name)
+            action.setData(col)
+            action.setCheckable(True)
+            action.setChecked(selected == {col})
+        return colors
 
     def _bulk_menu(self, pos, items):
         """多选时的批量操作菜单。"""
@@ -1622,16 +1627,19 @@ class MainWindow(QMainWindow):
         n = len(ids)
         if not n:
             return
+        notes = [self.lib.notes[nid] for nid in ids]
         menu = QMenu(self)
+        color_menu = None
         if self.view[0] == "trash":
             a_restore = menu.addAction(f"恢复 {n} 条")
             a_purge = menu.addAction(f"彻底删除 {n} 条")
             a_pin = a_arch = None
         else:
             a_purge = None
-            pinned = all(self.lib.notes[i].pinned_at for i in ids)
+            pinned = all(note.pinned_at for note in notes)
             a_pin = menu.addAction(f"取消置顶 {n} 条" if pinned else f"置顶 {n} 条")
-            arch = all(self.lib.notes[i].state == "archived" for i in ids)
+            color_menu = self._color_menu(menu, notes)
+            arch = all(note.state == "archived" for note in notes)
             a_arch = menu.addAction(f"取消归档 {n} 条" if arch else f"归档 {n} 条")
             if arch and any(
                 (topic := self.lib.topics.get(self.lib.notes[i].topic_id)) and topic.state == "archived" for i in ids
@@ -1649,10 +1657,13 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         a_del = menu.addAction(f"删除 {n} 条") if self.view[0] != "trash" else None
         act = menu.exec_(pos)
-        if act is None:
+        menu.deleteLater()
+        if act is None or not act.isEnabled() or any(self.lib.notes.get(note.id) is not note for note in notes):
             return
         if act is a_pin:
-            self._bulk_apply(ids, "unpin" if self.lib.notes[ids[0]].pinned_at else "pin")
+            self._bulk_apply(ids, "unpin" if pinned else "pin")
+        elif color_menu is not None and act.parent() is color_menu:
+            self._bulk_apply(ids, "color", act.data())
         elif act is a_arch:
             self._bulk_apply(ids, "unarchive" if arch else "archive")
         elif act is a_restore:
@@ -1666,8 +1677,11 @@ class MainWindow(QMainWindow):
             self._bulk_apply(ids, "move", act.data())
 
     def _bulk_apply(self, ids, kind: str, payload=None):
-        """对一批笔记执行同一操作。kind: pin/unpin/archive/unarchive/restore/delete/purge/move"""
+        """单条、批量、编辑工具栏共用保存、撤销和刷新流程。"""
         if not self.save_now():
+            return False
+        ids = [nid for nid in dict.fromkeys(ids) if nid in self.lib.notes]
+        if not ids:
             return False
         labels = {
             "pin": "置顶",
@@ -1678,25 +1692,26 @@ class MainWindow(QMainWindow):
             "delete": "移到回收站",
             "purge": "彻底删除",
             "move": "移动到主题",
+            "color": "颜色标记",
+            "reminder": "设置提醒" if payload else "清除提醒",
         }
+        label = labels[kind] if len(ids) == 1 else f"{labels[kind]} {len(ids)} 条笔记"
         try:
-            with self.undoable(f"{labels[kind]} {len(ids)} 条笔记", note_ids=ids):
-                if kind in ("pin", "unpin"):
-                    self.lib.pin_notes(ids, kind == "pin")
-                elif kind in ("archive", "unarchive"):
-                    self.lib.archive_notes(ids, kind == "archive")
-                elif kind == "restore":
-                    self.lib.restore_notes(ids)
-                elif kind in ("delete", "purge"):
-                    if not self.lib.delete_notes(ids, hard=kind == "purge"):
-                        return False
-                elif kind == "move" and not self.lib.move_notes(ids, payload):
-                    return False
-        except OSError:
+            with self.undoable(label, note_ids=ids):
+                changed = self.lib.apply_note_action(ids, kind, payload)
+        except (OSError, VaultError):
             self._toast("操作未能保存，请检查数据目录后重试", 6000)
             return False
-        self.refresh_topics()
-        self._reload_notes(preserve_scroll=True)
+        if not changed:
+            return False
+        if kind in ("color", "reminder"):
+            # 状态标识不影响排序和筛选，无需重建卡片或重置文字选区。
+            self.editor.refresh_note_meta()
+            self.note_list.viewport().update()
+        else:
+            if kind not in ("pin", "unpin"):
+                self.refresh_topics()
+            self._reload_notes(preserve_scroll=True)
         return True
 
     # ---------------- 编辑保存 ----------------

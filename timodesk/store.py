@@ -1208,56 +1208,64 @@ class Library:
         return len(previous)
 
     def toggle_pin(self, note_id: str) -> None:
-        n = self.notes.get(note_id)
-        if not n:
-            return
-        n.pinned_at = None if n.pinned_at else now_iso()
-        self.save()
+        note = self.notes.get(note_id)
+        if note is not None:
+            self.pin_notes([note_id], not note.pinned_at)
 
     def archive_notes(self, note_ids, archived: bool = True) -> int:
-        """批量归档 / 取消归档，返回改动条数（只存一次盘）。"""
-        ts = now_iso()
-        n = 0
+        """手动归档时间和归档状态一起写入，失败时一起恢复。"""
+        stamp = now_iso() if archived else None
+        target = "archived" if archived else "active"
+        fields = {}
         for nid in note_ids:
             note = self.notes.get(nid)
-            if not note or note.state == "trash":
+            if not note or note.state in ("trash", target):
                 continue
             topic = self.topics.get(note.topic_id)
             if not archived and topic is not None and topic.state == "archived":
                 continue
-            target = "archived" if archived else "active"
-            if note.state == target:
-                continue
-            note.state = target
-            note.archived_at = ts if archived else None
-            n += 1
-        if n:
-            self.save()
-        return n
+            fields[nid] = {"state": target, "archived_at": stamp}
+        self.restore(Snapshot(notes=fields), fields)
+        return len(fields)
 
     def pin_notes(self, note_ids, pinned: bool = True) -> int:
-        """批量置顶 / 取消置顶（只存一次盘）。"""
-        ts = now_iso()
-        n = 0
-        for nid in note_ids:
-            note = self.notes.get(nid)
-            if not note:
-                continue
-            if bool(note.pinned_at) == pinned:
-                continue
-            note.pinned_at = ts if pinned else None
-            n += 1
-        if n:
-            self.save()
-        return n
+        """批量置顶或取消，保留原本已置顶的时间。"""
+        stamp = now_iso() if pinned else None
+        fields = {
+            nid: {"pinned_at": stamp}
+            for nid in note_ids if nid in self.notes and bool(self.notes[nid].pinned_at) != pinned
+        }
+        self.restore(Snapshot(notes=fields), fields)
+        return len(fields)
 
     def set_reminder(self, note_id: str, when_iso: str | None) -> None:
         """设置/清除笔记提醒。when_iso 为 None 表示清除。"""
-        n = self.notes.get(note_id)
-        if not n:
-            return
-        n.remind_at = when_iso
-        self.save()
+        if note_id in self.notes:
+            self.restore(Snapshot(notes={note_id: {"remind_at": when_iso}}), [note_id])
+
+    def apply_note_action(self, ids, kind: str, value=None) -> int:
+        """卡片和编辑页共用的单次提交，返回发生变化的条数。"""
+        if kind in ("pin", "unpin"):
+            return self.pin_notes(ids, kind == "pin")
+        if kind in ("archive", "unarchive"):
+            return self.archive_notes(ids, kind == "archive")
+        if kind == "restore":
+            return self.restore_notes(ids)
+        if kind in ("delete", "purge"):
+            return self.delete_notes(ids, hard=kind == "purge")
+        if kind == "move":
+            return self.move_notes(ids, value)
+        if kind == "color":
+            fields = {nid: {"color": value} for nid in ids if nid in self.notes and self.notes[nid].color != value}
+            self.restore(Snapshot(notes=fields), fields)
+            return len(fields)
+        if kind == "reminder":
+            nid, = ids
+            if nid in self.notes and self.notes[nid].remind_at != value:
+                self.set_reminder(nid, value)
+                return 1
+            return 0
+        raise ValueError(f"未知的笔记操作 {kind}")
 
     def due_reminders(self, now: float | None = None) -> list[Note]:
         """取出已到时间、还没提醒过的笔记，并把 remind_at 清空（只提醒一次）。"""
@@ -1280,10 +1288,7 @@ class Library:
         return items[:limit]
 
     def toggle_color(self, note_id: str, color: str | None) -> None:
-        n = self.notes.get(note_id)
-        if n:
-            n.color = color
-            self.save()
+        self.apply_note_action([note_id], "color", color)
 
     def touch(self, note_id: str) -> None:
         """更新笔记的修改时间。"""

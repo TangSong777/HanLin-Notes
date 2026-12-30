@@ -68,6 +68,7 @@ from PyQt5.QtWidgets import (
 from ..render import TASK_RE, is_task_line, render
 from ..store import date_countdown, TYPE_LABELS, Library, Note
 from ..secrets import SecretError, current_vault
+from ..vault import VaultError
 from .dialogs import VaultDialog, confirm
 from .document_search import DocumentSearch
 from .dialogs import error as dlg_error
@@ -399,9 +400,10 @@ class NoteEditor(QWidget):
     requestNewNote = pyqtSignal()
     actionsRequested = pyqtSignal()
 
-    def __init__(self, lib: Library, parent=None):
+    def __init__(self, lib: Library, parent=None, *, apply_action=None):
         super().__init__(parent)
         self.lib = lib
+        self._apply_action = apply_action
         self.note: Note | None = None
         self._loading = False
         self._dirty = False
@@ -456,6 +458,7 @@ class NoteEditor(QWidget):
         for name, color in NOTE_COLORS:
             act = colors.addAction(color_icon(color), name)
             act.setData(color)
+            act.setCheckable(True)
         colors.triggered.connect(lambda action: self._set_color(action.data()))
         self.btn_color.setMenu(colors)
         topline.addWidget(self.btn_color)
@@ -1270,7 +1273,10 @@ class NoteEditor(QWidget):
             return
         self.type_icon.setPixmap(glyph(self.note.type, "accent_text").pixmap(15))
         self.btn_color.setIcon(color_icon(self.note.color))
+        for action in self.btn_color.menu().actions():
+            action.setChecked(action.data() == self.note.color)
         self.btn_pin.setChecked(bool(self.note.pinned_at))
+        self.btn_pin.setToolTip("取消置顶" if self.note.pinned_at else "置顶")
         self._sync_remind()
         readonly = self.note.state == "trash" or self.note.id in self.lib.unreadable
         if self._readonly != readonly:
@@ -1706,19 +1712,26 @@ class NoteEditor(QWidget):
         self._flash("已复制")
 
     # ================= 笔记操作 =================
-    def _toggle_pin(self):
-        if not self.note:
+    def _change_meta(self, kind, value=None):
+        if not self.note or self._readonly:
             return
-        self.lib.toggle_pin(self.note.id)
-        self.note.pinned_at = self.lib.notes[self.note.id].pinned_at
-        self.metaChanged.emit()
+        try:
+            apply = self._apply_action or self.lib.apply_note_action
+            changed = apply([self.note.id], kind, value)
+        except (OSError, VaultError):
+            self._flash("操作未能保存，请稍后重试")
+            changed = False
+        # 置顶按钮和颜色菜单在点击时会先改变勾选状态。保存失败时也按实际状态刷新。
+        self.refresh_note_meta()
+        if changed and self._apply_action is None:
+            self.metaChanged.emit()
+
+    def _toggle_pin(self):
+        if self.note:
+            self._change_meta("unpin" if self.note.pinned_at else "pin")
 
     def _set_color(self, color):
-        if not self.note:
-            return
-        self.note.color = color
-        self.lib.toggle_color(self.note.id, color)
-        self.metaChanged.emit()
+        self._change_meta("color", color)
 
     def _sync_remind(self):
         n = self.note
@@ -1737,16 +1750,15 @@ class NoteEditor(QWidget):
         from .dialogs import ReminderDialog
         from ..store import from_iso, to_iso
 
-        cur = from_iso(self.note.remind_at)
+        note = self.note
+        cur = from_iso(note.remind_at)
         d = ReminderDialog(self, cur, has_reminder=bool(self.note.remind_at))
-        if not d.exec_():
+        if not d.exec_() or self.note is not note or self.lib.notes.get(note.id) is not note:
             return
         if d.cleared:
-            self.lib.set_reminder(self.note.id, None)
+            self._change_meta("reminder", None)
         elif d.result_when:
-            self.lib.set_reminder(self.note.id, to_iso(d.result_when))
-        self._sync_remind()
-        self.metaChanged.emit()
+            self._change_meta("reminder", to_iso(d.result_when))
 
     # ================= 预览 =================
     def _on_anchor(self, url: QUrl):
