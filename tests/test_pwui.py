@@ -196,6 +196,9 @@ QApplication.clipboard().clear()
 ed._copy_password()
 app.processEvents()
 check("锁定态点复制不写剪贴板", QApplication.clipboard().text() == "")
+before_copy = set(lib.notes)
+window._duplicate_note(a1)
+check("取消解锁时不产生账号副本", set(lib.notes) == before_copy)
 editor_mod.VaultDialog.exec_ = original_exec
 vault.unlock("pw-check-2026")
 
@@ -263,6 +266,17 @@ app.processEvents()
 ed.btn_pw_view.click()
 app.processEvents()
 check("连点两下回到遮罩态", ed._pw_state == "masked")
+
+window._duplicate_note(a1)
+new_id, = set(lib.notes) - before_copy
+saved_copy = Library(work).load().notes[new_id]
+check("副本按新 ID 保护账号密码", saved_copy.password != a1.password
+      and vault.unseal(saved_copy.password, new_id) == "NewPass9")
+check("创建副本时不保留明文", not lib.notes[new_id].password_plain and b"NewPass9" not in lib.json_path.read_bytes())
+window.undo()
+check("撤销复制保留原账号", set(lib.notes) == before_copy)
+window.redo()
+check("重做后账号副本仍可读", vault.unseal(lib.notes[new_id].password, new_id) == "NewPass9")
 
 print(f"\n{PASSED}/{TOTAL} PASS")
 if FAILS:

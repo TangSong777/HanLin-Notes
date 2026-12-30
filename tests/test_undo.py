@@ -284,7 +284,7 @@ path = lib.note_path(pair[1])
 path.write_bytes("外部修改".encode())
 check("重做不覆盖外部修改", w.redo() is None and path.read_bytes() == "外部修改".encode()
       and lib.note_path(pair[0]).read_bytes() == lib.content(pair[0]).encode())
-check("回滚成功清理本次临时副本", not list(lib.notes_dir.glob(".undo-*")))
+check("回滚成功清理本次临时副本", not list(lib.root.glob(".undo-*")))
 
 print(f"\n{ok}/{ok + fail} PASS" if not fail else f"\n{ok}/{ok + fail}，{fail} 项失败")
 w.close()

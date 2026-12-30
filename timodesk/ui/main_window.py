@@ -1237,9 +1237,13 @@ class MainWindow(QMainWindow):
         if self._topic_name_taken(name):
             info(self, "已有同名主题", f"已经有一个叫「{name}」的主题了，换个名字吧。")
             return
-        with self.undoable("新建主题") as scope:
-            t = self.lib.add_topic(name)
-            scope.topics.add(t.id)
+        try:
+            with self.undoable("新建主题") as scope:
+                t = self.lib.add_topic(name)
+                scope.topics.add(t.id)
+        except (OSError, VaultError):
+            self._toast("新建主题未能保存，请检查数据目录后重试", 6000)
+            return
         if self.topic_filter == "archived":
             self._set_topic_filter("active")
         self.refresh_topics()
@@ -1542,6 +1546,7 @@ class MainWindow(QMainWindow):
                 act.setData(t.id)
         a_history = menu.addAction("历史版本…")
         a_dup = menu.addAction("复制笔记")
+        a_dup.setEnabled(nid not in self.lib.unreadable and topic is not None and topic.state != "trash")
         a_copy_md = menu.addAction("复制为 Markdown")
         a_export_md = menu.addAction("导出为 Markdown…")
         a_export_pdf = menu.addAction("导出为 PDF…")
@@ -1599,14 +1604,29 @@ class MainWindow(QMainWindow):
         elif act.parent() is color_menu:
             self._bulk_apply([nid], "color", act.data())
         elif act is a_dup:
-            with self.undoable("复制笔记") as scope:
-                copy = self.lib.add_note(note.topic_id, note.type, self.lib.content(nid), note.title)
-                copy.url, copy.account, copy.password, copy.remark = note.url, note.account, note.password, note.remark
-                copy.date, copy.images, copy.description = note.date, list(note.images), note.description
+            self._duplicate_note(note)
+
+    def _duplicate_note(self, note):
+        try:
+            if note.password and not self.editor._unlock_vault("复制账号笔记需要解锁解析密码。"):
+                return
+            if self.lib.notes.get(note.id) is not note or note.id in self.lib.unreadable:
+                return
+            with self.undoable("复制笔记", topic_ids=[note.topic_id]) as scope:
+                drafts = [(note, self.lib.content(note.id))]
+                copy, = self.lib.add_notes(note.topic_id, drafts, vault=current_vault())
                 scope.notes.add(copy.id)
-                self.lib.save()
-            self.refresh_topics()
-            self._reload_notes(animate=True)
+        except SecretError:
+            self._toast("无法读取原笔记的账号密码，已取消复制", 6000)
+            return
+        except (OSError, VaultError):
+            self._toast("复制未能保存，请检查数据目录后重试", 6000)
+            return
+        self.refresh_topics()
+        if self.view[0] == "trash" or note.state != copy.state:
+            self.select_nav("archived" if copy.state == "archived" else "all")
+        self._reload_notes(select_id=copy.id, animate=True)
+        self._toast("已复制笔记")
 
     def _color_menu(self, menu, notes):
         colors = menu.addMenu("颜色标记")
@@ -1733,10 +1753,14 @@ class MainWindow(QMainWindow):
             if not t or t.state == "trash":
                 t = topics[0]
             topic_id = t.id
+        try:
+            with self.undoable(f"新建{TYPE_LABELS.get(note_type, '笔记')}", topic_ids=[topic_id]) as scope:
+                note = self.lib.add_note(topic_id, note_type, "", None)
+                scope.notes.add(note.id)
+        except (OSError, VaultError):
+            self._toast("新建笔记未能保存，请检查数据目录后重试", 6000)
+            return
         self._clear_search()
-        with self.undoable(f"新建{TYPE_LABELS.get(note_type, '笔记')}") as scope:
-            note = self.lib.add_note(topic_id, note_type, "", None)
-            scope.notes.add(note.id)
         self.settings.set("last_topic_id", topic_id)
         self.refresh_topics()
         if self.view != ("topic", topic_id):
@@ -1872,74 +1896,104 @@ class MainWindow(QMainWindow):
             return False
         return any(self._droppable(u.toLocalFile()) for u in md.urls())
 
+    def _accept_import(self, event) -> bool:
+        # Shift 拖入时资源管理器可能建议移动。导入只读取源文件。
+        if not (event.possibleActions() & Qt.CopyAction) or not self._has_droppable(event):
+            event.ignore()
+            return False
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
+        return True
+
     def dragEnterEvent(self, e):
-        if self._has_droppable(e):
-            e.acceptProposedAction()
-        else:
-            e.ignore()
+        self._accept_import(e)
 
     def dragMoveEvent(self, e):
-        if self._has_droppable(e):
-            e.acceptProposedAction()
-        else:
-            e.ignore()
+        self._accept_import(e)
 
     def dropEvent(self, e):
-        md = e.mimeData()
-        if md is not None and md.hasUrls():
-            for u in md.urls():
-                p = u.toLocalFile()
-                if self._droppable(p):
-                    e.acceptProposedAction()
-                    self._import_text_file(p)
-                    return
-        e.ignore()
+        if not self._accept_import(e):
+            return
+        paths = [url.toLocalFile() for url in e.mimeData().urls()]
+        if not self._import_text_files([p for p in paths if self._droppable(p)]):
+            e.ignore()
+
+    @staticmethod
+    def _text_draft(path: Path) -> tuple[Note, str]:
+        raw = path.read_bytes()
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = raw.decode("utf-16")
+        else:
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("gbk")
+        body = text.replace("\r\n", "\n").replace("\r", "\n")
+        first, _, rest = body.partition("\n")
+        title = first[2:].strip() if first.startswith("# ") else ""
+        if title:
+            # 只取走标题和一行分隔空行，保留代码缩进和 Markdown 行末换行。
+            body = rest.removeprefix("\n")
+        draft = Note(id="", topic_id="", type="article" if title else "note",
+                     title=title or path.stem.strip() or "新笔记")
+        return draft, body
 
     def _import_text_file(self, path: str):
-        """把 .md / .txt 拖进来 → 在当前主题新建一条笔记。"""
+        return self._import_text_files([path])
+
+    def _import_text_files(self, paths):
+        """拖入的可读文档作为一批导入，跳过库内和本批重复项。"""
         if not self.save_now():
-            return
-        try:
-            raw = Path(path).read_bytes()
-        except OSError as exc:
-            self._toast(f"读不了这个文件：{exc}")
-            return
-        text = None
-        for enc in ("utf-8-sig", "utf-8", "gbk"):
+            return False
+        from ..store import note_fingerprint
+
+        drafts = {}
+        titles = set()
+        failed = 0
+        for path in paths:
             try:
-                text = raw.decode(enc)
-                break
-            except UnicodeDecodeError:
+                draft, body = self._text_draft(Path(path))
+            except (OSError, UnicodeError):
+                failed += 1
                 continue
-        if text is None:
-            self._toast("这个文件的编码认不出来")
-            return
-        stem = Path(path).stem.strip() or "新笔记"
-        body = text.replace("\r\n", "\n").strip()
-        title = ""
-        lines = body.split("\n")
-        if lines and lines[0].startswith("# "):
-            title = lines[0][2:].strip()
-            body = "\n".join(lines[1:]).strip()
-        topic_id = self.view[1] if self.view[0] == "topic" and self.view[1] else None
+            titles.add((draft.type, draft.title))
+            drafts.setdefault(note_fingerprint(draft, body), (draft, body))
+        for note in self.lib.notes.values():
+            if (note.type, note.title) in titles:
+                drafts.pop(note_fingerprint(note, self.lib.content(note.id)), None)
+        if not drafts:
+            self._toast("文件读取失败，请检查文件和编码" if failed else "已有相同的笔记，已跳过重复导入。")
+            return False
+
+        topic_id = self.view[1] if self.view[0] == "topic" else None
         if not topic_id:
             topics = self.lib.sorted_topics()
-            topic_id = topics[0].id if topics else self.lib.add_topic("我的笔记").id
-        from ..store import note_fingerprint
-        candidate = Note(id="", topic_id=topic_id, type="article" if title else "note", title=title or stem)
-        fingerprint = note_fingerprint(candidate, body)
-        if any(note_fingerprint(item, self.lib.content(item.id)) == fingerprint
-               for item in self.lib.notes.values() if item.type == candidate.type and item.title == candidate.title):
-            self._toast("已有相同的笔记，已跳过重复导入。")
-            return
-        if title:
-            note = self.lib.add_note(topic_id, "article", content=body, title=title)
-        else:
-            note = self.lib.add_note(topic_id, "note", content=body, title=stem)
+            topic_id = topics[0].id if topics else None
+        try:
+            with self.undoable("导入文本", topic_ids=[topic_id] if topic_id else []) as scope:
+                notes = self.lib.add_notes(topic_id, list(drafts.values()))
+                scope.notes.update(note.id for note in notes)
+                if topic_id is None:
+                    scope.topics.add(notes[0].topic_id)
+        except (OSError, VaultError):
+            self._toast("导入未能保存，请检查数据目录后重试", 6000)
+            return False
+        first = notes[0]
+        self._clear_search()
         self.refresh_topics()
-        self._reload_notes(select_id=note.id, animate=True)
+        target = "archived" if first.state == "archived" else "all"
+        if self.view[0] not in ("topic", target):
+            self.select_nav(target)
+        self._reload_notes(select_id=first.id, animate=True)
         self._open_document()
-        self._toast(f"已导入「{note.display_title(self.lib.content(note.id))}」")
+        message = f"已导入「{first.title}」" if len(paths) == 1 else f"已导入 {len(notes)} 条笔记"
+        duplicates = len(paths) - len(notes) - failed
+        if duplicates:
+            message += f"，跳过重复 {duplicates} 条"
+        if failed:
+            message += f"，读取失败 {failed} 个文件"
+        self._toast(message)
+        return True
 
     def empty_trash(self):
         """回收站里彻底删掉，和手机版一样有二次确认。"""

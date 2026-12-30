@@ -515,7 +515,10 @@ class Library:
     def snapshot(self, note_ids=(), topic_ids=()) -> Snapshot:
         """抓一份「这些对象现在长什么样」，撤销时按它回滚。"""
         snap = Snapshot()
-        for nid in note_ids:
+        wanted = set(note_ids)
+        # 批量操作的范围是集合，按库中的插入顺序取快照，避免同一毫秒的笔记重做后乱序。
+        ordered = (nid for nid in self.notes if nid in wanted) if len(wanted) > 1 else wanted
+        for nid in ordered:
             note = self.notes.get(nid)
             if note is None:
                 continue
@@ -532,14 +535,21 @@ class Library:
     def _restore_fields(records, ids, target, expected, record_type, rollback):
         """原位更新已有对象，返回下次反向操作需要的值。"""
         inverse = {}
-        for key in ids:
+        # 新记录按源文件顺序插入，时间相同时排序仍与拖入顺序一致。
+        prior_ids = expected if expected is not None else ids
+        if ids - target.keys():
+            # 删除失败时回退字典顺序，避免刚撤销的多篇笔记在列表里换位。
+            rollback.callback(records.update, records.copy())
+            rollback.callback(records.clear)
+        for key in dict.fromkeys((*target, *prior_ids)):
+            if key not in ids:
+                continue
             current = records.get(key)
             if expected is not None and (current is None) != (key not in expected):
                 raise OSError("记录已在其他操作中变更")
             if key not in target:
                 if current is not None:
                     inverse[key] = current.to_json()
-                    rollback.callback(records.__setitem__, key, current)
                     del records[key]
                 continue
             fields = deepcopy(target[key])
@@ -561,7 +571,7 @@ class Library:
                 setattr(current, name, value)
         return inverse
 
-    def _stage_body(self, nid: str, body: str | None, backup: Path, rollback: ExitStack):
+    def _stage_body(self, nid: str, body: str | None, backup: Path | None, rollback: ExitStack):
         """暂存一份原件用于回退。None 表示移除，空字符串是有效正文。"""
         path = self.note_path(nid)
         if nid in self.unreadable:
@@ -577,6 +587,7 @@ class Library:
             return
         if self._load_text(path) != current:
             raise OSError("正文已在外部修改，请重新加载笔记库")
+        assert backup is not None
         original = backup / path.name
         if body is None:
             _replace_retry(path, original)
@@ -596,7 +607,11 @@ class Library:
         if not changed:
             yield
             return
-        backup = Path(tempfile.mkdtemp(prefix=".undo-", dir=self.notes_dir))
+        # 新建笔记没有原件，只需在失败时移除本次新写入的文件。
+        backup = None
+        if not self.notes.keys().isdisjoint(changed):
+            # 自动备份递归收集 notes 下的 Markdown，原件暂存于同卷的库根目录。
+            backup = Path(tempfile.mkdtemp(prefix=".undo-", dir=self.root))
         try:
             with ExitStack() as rollback:
                 for nid in sorted(changed):
@@ -607,11 +622,12 @@ class Library:
                 rollback.pop_all()
         except Exception:
             # 二次故障时保留未能归位的文件。
-            if not any(backup.iterdir()):
+            if backup is not None and not any(backup.iterdir()):
                 backup.rmdir()
             raise
         else:
-            shutil.rmtree(backup, ignore_errors=True)
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
         for nid in changed:
             self._forget_body(nid)
         self._content.update(bodies)
@@ -884,12 +900,15 @@ class Library:
     def new_id(self) -> str:
         return str(uuid.uuid4())
 
+    def _new_topic(self, name: str) -> Topic:
+        order = max((t.order for t in self.topics.values()), default=0.0) + 1.0
+        stamp = now_iso()
+        return Topic(id=self.new_id(), name=name.strip() or "未命名主题", created_at=stamp, updated_at=stamp, order=order)
+
     def add_topic(self, name: str) -> Topic:
-        order = max([t.order for t in self.topics.values()], default=0.0) + 1.0
-        t = Topic(id=self.new_id(), name=name.strip() or "未命名主题", created_at=now_iso(), updated_at=now_iso(), order=order)
-        self.topics[t.id] = t
-        self.save()
-        return t
+        topic = self._new_topic(name)
+        self.restore(Snapshot(topics={topic.id: topic.to_json()}), topic_ids=[topic.id])
+        return self.topics[topic.id]
 
     def rename_topic(self, topic_id: str, name: str) -> None:
         t = self.topics.get(topic_id)
@@ -1003,26 +1022,44 @@ class Library:
         self.save()
 
     def add_note(self, topic_id: str, type: str = "note", content: str = "", title: str | None = None) -> Note:
-        order = max([n.order for n in self.notes.values() if n.topic_id == topic_id], default=0.0) + 1.0
-        ts = now_iso()
-        # 在归档主题里新建的笔记直接就是归档状态，否则建完立刻「看不见」了
-        topic = self.topics.get(topic_id)
-        archived = bool(topic and topic.state == "archived")
-        n = Note(
-            id=self.new_id(),
-            topic_id=topic_id,
-            type=type,
-            state="archived" if archived else "active",
-            title=title,
-            created_at=ts,
-            updated_at=ts,
-            order=order,
-        )
-        self.notes[n.id] = n
-        self.set_content(n.id, content)
-        self._touch_topic(topic_id)
-        self.save()
-        return n
+        draft = Note(id="", topic_id=topic_id, type=type, title=title)
+        return self.add_notes(topic_id, [(draft, content)])[0]
+
+    def add_notes(self, topic_id: str | None, drafts: list[tuple[Note, str]], *, vault=None) -> list[Note]:
+        """新建、复制和拖入共用一次提交。首个主题也随笔记一起落盘。"""
+        if not drafts:
+            return []
+        stamp = now_iso()
+        target = Snapshot()
+        if topic_id is None:
+            topic = self._new_topic("我的笔记")
+            topic_id = topic.id
+            target.topics[topic_id] = topic.to_json()
+        else:
+            topic = self.topics.get(topic_id)
+            if topic is not None:
+                target.topics[topic_id] = {"updated_at": stamp}
+        order = max((n.order for n in self.notes.values() if n.topic_id == topic_id), default=0.0)
+        state = "archived" if topic and topic.state == "archived" else "active"
+        for source, content in drafts:
+            order += 1
+            note = Note(
+                id=self.new_id(), topic_id=topic_id, type=source.type, state=state, order=order,
+                created_at=stamp, updated_at=stamp, title=source.title, color=source.color,
+                url=source.url, description=source.description, images=source.images, date=source.date,
+                account=source.account, remark=source.remark, tags=source.tags,
+            )
+            if source.password:
+                # 账号密文绑定笔记 ID。仅通过已解锁的密码库为副本重新封装。
+                if vault is None or not vault.unlocked:
+                    raise OSError("请先解锁账号密码")
+                from .secrets import looks_sealed
+                value = vault.unseal(source.password, source.id) if looks_sealed(source.password) else source.password
+                note.password = vault.seal(value, note.id)
+            target.notes[note.id] = note.to_json()
+            target.contents[note.id] = content
+        self.restore(target, target.notes, target.topics)
+        return [self.notes[nid] for nid in target.notes]
 
     def update_note(self, note: Note) -> None:
         self.notes[note.id] = note
