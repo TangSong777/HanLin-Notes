@@ -68,7 +68,7 @@ lib.move_note(note.id, t.id)
 ok.append(("换主题", lib.notes[note.id].topic_id == t.id))
 lib.save()
 loaded = Library(lib.root).load()
-with patch("timodesk.store._replace_retry", side_effect=AssertionError("unchanged metadata was written")):
+with patch("timodesk.file_io.replace_retry", side_effect=AssertionError("unchanged metadata was written")):
     loaded.save()
 loaded.notes[note.id].title = "修改后的标题"
 loaded.save()

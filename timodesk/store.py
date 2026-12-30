@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from .file_io import replace_retry as _replace_retry
 from .history import NoteHistory
 from .transfer import attachment_names
 from .vault import Vault, VaultError
@@ -94,18 +95,6 @@ TYPE_CODE = {"note": 0, "account": 1, "link": 2, "gallery": 3, "article": 4, "da
 STATES = ("active", "archived", "trash")
 STATE_LABELS = {"active": "笔记", "archived": "归档", "trash": "回收站"}
 _LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
-
-
-def _replace_retry(tmp: Path, target: Path, attempts: int = 6) -> None:
-    """Windows 上文件被短暂占用时重试。每次写入使用独立临时文件，丢失必须报错。"""
-    for attempt in range(attempts):
-        try:
-            os.replace(tmp, target)
-            return
-        except PermissionError:
-            if attempt == attempts - 1:
-                raise
-            time.sleep(0.05 * (attempt + 1))
 
 
 def _content_key(text: str) -> str:
@@ -374,18 +363,7 @@ class Library:
         return self.vault.read_bytes(path).decode("utf-8")
 
     def _dump(self, path: Path, data: bytes) -> None:
-        """原子写入（开了加密就先加密），临时文件用唯一名避免并发互踩。"""
-        rel = path.relative_to(self.root).as_posix()
-        payload = self.vault.seal_bytes(data, rel) if self.vault.enabled() else data
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix="." + path.stem + "-", suffix=".tmp", dir=path.parent)
-        tmp = Path(name)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload)
-            _replace_retry(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        self.vault.write_bytes(path, data)
 
     # ---------- 路径 ----------
     @property

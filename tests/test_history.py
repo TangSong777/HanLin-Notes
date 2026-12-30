@@ -125,5 +125,28 @@ dlg2 = HistoryDialog(win, lib, empty_note.id)
 check("空历史显示提示", dlg2.empty.isVisible() or dlg2.list.count() == 0)
 dlg2.deleteLater()
 
+# ---- 11. 相同毫秒内的写入、滚动淘汰和结构异常 ----
+fast = lib.add_note(t.id, "article", title="连续版本")
+lib.history.keep = 3
+lib.history.merge = 0
+with patch("timodesk.history._stamp", return_value="20261230-100000-123"):
+    for index in range(9):
+        lib.history.capture(fast, f"快照 {index}")
+versions = lib.history.versions(fast.id)
+check("相同毫秒保留最近三个版本", [lib.history.read(fast.id, item.stamp)["content"] for item in versions]
+      == ["快照 8", "快照 7", "快照 6"])
+bad = lib.history.note_dir(fast.id) / "99991231-235959-000.json"
+bad.write_text("[]", encoding="utf-8")
+check("结构损坏的历史从列表跳过", len(lib.history.versions(fast.id)) == 3
+      and lib.history.read(fast.id, bad.stem) is None)
+try:
+    with patch("timodesk.file_io.replace_retry", side_effect=OSError("busy")):
+        lib.history.capture(fast, "写入失败")
+except OSError:
+    check("失败时保留历史且移除临时副本", lib.history.versions(fast.id) == versions
+          and not list(bad.parent.glob("*.tmp")))
+else:
+    check("写入失败不能报告成功", False)
+
 print(f"\n{ok}/{total} PASS")
 sys.exit(0 if ok == total else 1)

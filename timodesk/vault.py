@@ -27,11 +27,12 @@ import hmac
 import json
 import os
 import secrets as _secrets
-import tempfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
+
+from .file_io import write_atomic
 
 MANIFEST = "vault.json"
 MAGIC = b"HLNV"
@@ -125,9 +126,7 @@ class Vault:
         }
         self.root.mkdir(parents=True, exist_ok=True)
         text = json.dumps(data, ensure_ascii=False, indent=2)
-        tmp = self.manifest_path.with_suffix(".json.tmp")
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        os.replace(tmp, self.manifest_path)
+        write_atomic(self.manifest_path, text.encode("utf-8"))
         self.key = key
         _UNLOCKED[self._id] = key
         count = self.seal_tree() if seal_existing else 0
@@ -193,21 +192,9 @@ class Vault:
 
     def write_bytes(self, path: Path, data: bytes) -> None:
         rel = path.relative_to(self.root).as_posix()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.enabled() or self._is_plain(rel):
-            path.write_bytes(data)
-            return
-        if self._key() is None:
-            raise VaultError("数据还没解锁，不能写入。")
-        fd, name = tempfile.mkstemp(prefix=".seal-", suffix=".tmp", dir=path.parent)
-        tmp = Path(name)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(self.seal_bytes(data, rel))
-            os.replace(tmp, path)
-        finally:
-            if tmp.exists():
-                tmp.unlink()
+        if self.enabled() and not self._is_plain(rel):
+            data = self.seal_bytes(data, rel)
+        write_atomic(path, data)
 
     def read_text(self, path: Path) -> str:
         return self.read_bytes(path).decode("utf-8")

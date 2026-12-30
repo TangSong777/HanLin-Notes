@@ -21,10 +21,14 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+
+from .file_io import write_atomic
+from .vault import VaultError
 
 # 一条笔记最多留多少版；超出就删最旧的
 KEEP_PER_NOTE = 50
@@ -66,7 +70,7 @@ def _stamp(dt: datetime | None = None) -> str:
 
 
 def _now_iso() -> str:
-    return datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.") + f"{datetime.utcnow().microsecond // 1000:03d}Z"
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 class NoteHistory:
@@ -82,6 +86,7 @@ class NoteHistory:
         self.root = Path(root)
         self.keep = keep
         self.merge = merge
+        self._capture_lock = threading.Lock()
         # 整库加密开启时，历史里的正文同样要加解密
         self.vault = vault
 
@@ -100,8 +105,8 @@ class NoteHistory:
         out: list[Version] = []
         for p in d.glob("*.json"):
             try:
-                data = json.loads(self._read(p))
-            except (OSError, ValueError):
+                data = self._record(p)
+            except (OSError, ValueError, VaultError):
                 continue
             out.append(
                 Version(
@@ -126,29 +131,34 @@ class NoteHistory:
             for path in folder.iterdir():
                 if path.suffix.lower() != ".json":
                     continue
-                data = json.loads(self._read(path))
-                if not isinstance(data, dict) or not isinstance(data.get("fields", {}), dict):
-                    raise ValueError("历史版本无法识别")
-                yield data
+                yield self._record(path)
+
+    def _record(self, path: Path) -> dict:
+        text = self.vault.read_text(path) if self.vault is not None else path.read_text(encoding="utf-8")
+        data = json.loads(text)
+        if not isinstance(data, dict) or not isinstance(data.get("fields", {}), dict):
+            raise ValueError("历史版本无法识别")
+        if not isinstance(data.get("content"), str):
+            raise ValueError("历史正文无法识别")
+        return data
 
     def _latest(self, note_id: str) -> tuple[Path, dict] | None:
         """最新一版：文件名是定宽时间戳，字典序即时间序，不必解析全部版本。"""
         d = self.note_dir(note_id)
         if not d.is_dir():
             return None
-        for name in sorted((p.name for p in d.glob("*.json")), reverse=True):
-            path = d / name
+        for path in sorted(d.glob("*.json"), key=lambda p: p.stem, reverse=True):
             try:
-                return path, json.loads(self._read(path))
-            except (OSError, ValueError):
+                return path, self._record(path)
+            except (OSError, ValueError, VaultError):
                 continue
         return None
 
     def read(self, note_id: str, stamp: str) -> dict | None:
         p = self.note_dir(note_id) / f"{stamp}.json"
         try:
-            return json.loads(self._read(p))
-        except (OSError, ValueError):
+            return self._record(p)
+        except (OSError, ValueError, VaultError):
             return None
 
     def count(self, note_id: str) -> int:
@@ -157,10 +167,11 @@ class NoteHistory:
 
     # ---------- 写 ----------
     def capture(self, note, content: str) -> bool:
-        """给「旧版本」留档。内容与最近一版相同、或太频繁，就不写。
+        """单个库内串行决定合并或新建，避免多个保存同时选中同一文件。"""
+        with self._capture_lock:
+            return self._capture(note, content)
 
-        返回是否真的写了一份。
-        """
+    def _capture(self, note, content: str) -> bool:
         text = content or ""
         if len(text.encode("utf-8")) > MAX_BYTES:
             return False
@@ -188,41 +199,42 @@ class NoteHistory:
                 when = datetime.fromisoformat(str(prev.get("at") or "").replace("Z", "+00:00")).timestamp()
             except (ValueError, AttributeError):
                 when = 0.0
-            if time.time() - when < self.merge:
+            if self.merge > 0 and 0 <= time.time() - when < self.merge:
                 # 短时间内连续保存：直接覆盖最新那版，避免历史被刷爆
                 self._write(newest_path, data)
                 return True
 
-        self.note_dir(note.id).mkdir(parents=True, exist_ok=True)
-        self._write(self.note_dir(note.id) / f"{_stamp()}.json", data)
+        directory = self.note_dir(note.id)
+        stamp = _stamp()
+        # 旧文件名精确到毫秒。额外序号保证同一毫秒的不同版本不会互相替换。
+        path = directory / f"{stamp}.json"
+        sequence = 0
+        if latest is not None and latest[0].stem.startswith(stamp + "-"):
+            suffix = latest[0].stem[len(stamp) + 1:]
+            if len(suffix) == 6 and suffix.isascii() and suffix.isdigit():
+                sequence = int(suffix)
+                path = latest[0]
+        while path.exists():
+            sequence += 1
+            path = directory / f"{stamp}-{sequence:06d}.json"
+        self._write(path, data)
         self._prune(note.id)
         return True
 
-    def _read(self, path: Path) -> str:
-        if self.vault is not None and self.vault.enabled():
-            return self.vault.read_bytes(path).decode("utf-8")
-        return path.read_text(encoding="utf-8")
-
     def _write(self, path: Path, data: dict) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
         text = json.dumps(data, ensure_ascii=False)
-        if self.vault is not None and self.vault.enabled():
+        if self.vault is not None:
             self.vault.write_text(path, text)
-            return
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        try:
-            os.replace(tmp, path)
-        except OSError:
-            tmp.unlink(missing_ok=True)
+        else:
+            write_atomic(path, text.encode("utf-8"))
 
     def _prune(self, note_id: str) -> None:
         d = self.note_dir(note_id)
         if not d.is_dir():
             return
-        for name in sorted((p.name for p in d.glob("*.json")), reverse=True)[self.keep :]:
+        for path in sorted(d.glob("*.json"), key=lambda p: p.stem, reverse=True)[self.keep :]:
             try:
-                (d / name).unlink()
+                path.unlink()
             except OSError:
                 pass
 
