@@ -9,6 +9,7 @@ import html
 import re
 import threading
 from pathlib import Path
+from urllib.parse import unquote
 
 import markdown
 
@@ -162,17 +163,21 @@ def _abs_images(html_text: str, root: Path) -> str:
     """把 attachments/xxx 的相对图片路径换成绝对 file:// URI，保证预览能显示。"""
 
     def repl(m: re.Match) -> str:
-        src = m.group(1)
-        if re.match(r"^(https?:|file:|data:|qrc:)", src):
+        src = html.unescape(m["src"])
+        if re.match(r"^(https?:|file:|data:|qrc:)", src, re.I):
             return m.group(0)
-        p = (root / src).resolve()
         try:
-            uri = p.as_uri()
-        except ValueError:
+            path = root / src
+            if "%" in src and not path.is_file():
+                decoded = unquote(path.name)
+                if "/" not in decoded and "\\" not in decoded and decoded not in ("", ".", ".."):
+                    path = path.with_name(decoded)
+            return f'{m["prefix"]}src="{path.resolve().as_uri()}"'
+        except (OSError, ValueError):
             return m.group(0)
-        return f'src="{uri}"'
 
-    return re.sub(r'src="([^"]+)"', repl, html_text)
+    return re.sub(r"""(?P<prefix><img\b[^<>]*?\s)src\s*=\s*(?P<q>['"])(?P<src>[^<>\r\n]+?)(?P=q)""",
+                  repl, html_text, flags=re.I)
 
 
 def _css(colors: dict[str, str], font_size: int) -> str:

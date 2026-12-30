@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import re
 import shutil
 from dataclasses import dataclass, field, replace
@@ -9,11 +10,44 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 LOCAL_ATTACHMENT_LINK = re.compile(
-    r"""\]\((?:<(?:\.\./)*attachments/(?P<angle>[^<>\r\n]+)>"""
-    r"""|(?:\.\./)*attachments/(?P<bare>(?:[^()<>\r\n]|\([^()\r\n]*\))+?))"""
-    r"""(?P<title>[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)"""
+    r"""\]\([ \t]*(?:<(?:\.\.?/)*attachments/(?P<angle>[^<>\r\n]+)>"""
+    r"""|(?:\.\.?/)*attachments/(?P<bare>(?:[^()<>\r\n]|\((?:[^()\r\n]|\([^()\r\n]*\))*\))+?))"""
+    r"""(?P<title>[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)"""
 )
 LOCAL_IMAGE_LINK = re.compile(r"!\[[^\]\r\n]*" + LOCAL_ATTACHMENT_LINK.pattern)
+
+
+# 旧正文还会用 HTML、引用定义、前后留白和裸路径来指向附件。
+_EXTRA_REFERENCES = re.compile(
+    r"""(?:src|href)\s*=\s*(?P<q>['"])(?:\.\.?/)*attachments/(?P<html>[^<>\r\n]+?)(?P=q)"""
+    r"""|<(?:\.\.?/)*attachments/(?P<angle>[^<>\r\n]+)>"""
+    r"""|attachments[/\\](?P<path>[^)\]\s"'<>]+)""",
+    re.I,
+)
+
+
+def attachment_names(text: str, available: dict[str, str]) -> set[str]:
+    """识别本地引用。优先匹配原文件名，其次按 URL 解码一次。"""
+    if "attachments" not in text.lower():
+        return set()
+    found = set()
+
+    def add(raw):
+        name = raw.strip()
+        if name.casefold() not in available:
+            name = unquote(html.unescape(name))
+        if name and "/" not in name and "\\" not in name and name not in {".", ".."}:
+            found.add(available.get(name.casefold(), name))
+
+    def markdown_link(match):
+        add(match["angle"] or match["bare"])
+        return ""
+
+    # 去掉已识别的目标，避免再把带空格的文件名截成半个缺失文件。
+    remaining = LOCAL_ATTACHMENT_LINK.sub(markdown_link, text)
+    for match in _EXTRA_REFERENCES.finditer(remaining):
+        add(match["html"] or match["angle"] or match["path"])
+    return found
 
 
 def file_digest(path: Path) -> str:

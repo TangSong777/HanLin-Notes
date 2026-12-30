@@ -63,6 +63,7 @@ from .dialogs import (
     info,
 )
 from .editor import NoteEditor
+from .thumbnails import file_revision
 from .theme import C, NOTE_COLORS, apply_theme, color_icon, resolve as resolve_theme
 from .title_bar import (
     HTBOTTOM,
@@ -2032,9 +2033,20 @@ class MainWindow(QMainWindow):
         self._reload_notes()
         self._toast(f"已把 {n} 条重复笔记移到回收站")
 
+    def _attachment_report(self):
+        if not self.save_now():
+            return None
+        try:
+            return self.lib.audit(snapshots=self.undo_stack.snapshots())
+        except OSError:
+            info(self, "数据检查", "无法读取笔记或附件目录，请检查资料库位置和访问权限。")
+            return None
+
     def audit_data(self):
         """看看正文文件、附件跟 library.json 对不对得上。"""
-        r = self.lib.audit()
+        r = self._attachment_report()
+        if r is None:
+            return
         lines = [f"共 {r['notes']} 条笔记、{r['attachments']} 个附件文件。"]
         problems = False
         if r["missing_md"]:
@@ -2051,7 +2063,10 @@ class MainWindow(QMainWindow):
                 lines.append(f"  · {name}")
             if len(r["missing_attachments"]) > 6:
                 lines.append(f"  · 还有 {len(r['missing_attachments']) - 6} 个…")
-        if r["unused_attachments"]:
+        if r["incomplete"]:
+            problems = True
+            lines.append("\n部分正文或历史版本无法核对，已暂停附件清理。")
+        elif r["unused_attachments"]:
             problems = True
             lines.append(
                 f"\n没有被引用的图片 {len(r['unused_attachments'])} 个"
@@ -2063,27 +2078,42 @@ class MainWindow(QMainWindow):
 
     def clean_attachments(self):
         """删掉 attachments/ 里没有任何笔记引用的图片（粘贴后又删掉文字常会留下）。"""
-        unused = self.lib.unused_attachments()
+        report = self._attachment_report()
+        if report is None:
+            return
+        if report["incomplete"]:
+            info(self, "清理未使用的图片", "部分正文或历史版本无法核对，已暂停清理。请先检查数据完整性。")
+            return
+        unused = report["unused_attachments"]
         if not unused:
             info(self, "清理未使用的图片", "没有发现多余的图片，附件目录是干净的。")
             return
-        size = 0
-        for name in unused:
-            try:
-                size += self.lib.attachment_path(name).stat().st_size
-            except OSError:
-                pass
+        try:
+            revisions = {name: file_revision(self.lib.attachment_path(name)) for name in unused}
+        except OSError:
+            self._toast("附件目录已变化，请重新检查")
+            return
+        size = sum(revision[0] for revision in revisions.values())
         sample = "、".join(unused[:3]) + ("…" if len(unused) > 3 else "")
         if not confirm(
             self,
             "清理未使用的图片",
             f"有 {len(unused)} 个图片文件没有被任何笔记引用（约 {size / 1024 / 1024:.1f} MB）：\n{sample}\n\n"
-            "删除后无法恢复（备份里也不含附件）。继续？",
+            "已保留历史版本和撤销记录引用的图片。删除其余文件后无法直接撤销，继续？",
             danger=True,
         ):
             return
-        n = self.lib.purge_attachments(unused)
-        self._toast(f"已清理 {n} 个文件")
+        if not self.save_now():
+            return
+        try:
+            unchanged = [name for name, revision in revisions.items()
+                         if file_revision(self.lib.attachment_path(name)) == revision]
+            n = self.lib.purge_attachments(unchanged, snapshots=self.undo_stack.snapshots())
+        except OSError:
+            self._toast("附件目录已变化，请重新检查")
+            return
+        skipped = len(unused) - n
+        self._toast(f"已清理 {n} 个文件" + (f"，保留 {skipped} 个文件" if skipped else ""))
 
     def backup_dialog(self, *, owner=None):
         from .dialogs import BackupDialog

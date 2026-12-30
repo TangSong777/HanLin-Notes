@@ -63,6 +63,12 @@ class UndoStack:
     def depth(self) -> tuple[int, int]:
         return len(self._done), len(self._undone)
 
+    def snapshots(self):
+        """撤销和重做仍能恢复的内容也需要保留附件。"""
+        for command in (*self._done, *self._undone):
+            yield command.before
+            yield command.after
+
     # ---------- 记录 ----------
     def push(self, cmd: Command) -> None:
         if not cmd.note_ids and not cmd.topic_ids and not cmd.before_state:

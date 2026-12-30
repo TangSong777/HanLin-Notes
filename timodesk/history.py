@@ -116,6 +116,21 @@ class NoteHistory:
         out.sort(key=lambda v: v.stamp, reverse=True)
         return out
 
+    def iter_snapshots(self):
+        """供附件清理逐份核对。遇到读不出的历史时，交给调用者中止清理。"""
+        if not self.dir.is_dir():
+            return
+        for folder in self.dir.iterdir():
+            if not folder.is_dir():
+                continue
+            for path in folder.iterdir():
+                if path.suffix.lower() != ".json":
+                    continue
+                data = json.loads(self._read(path))
+                if not isinstance(data, dict) or not isinstance(data.get("fields", {}), dict):
+                    raise ValueError("历史版本无法识别")
+                yield data
+
     def _latest(self, note_id: str) -> tuple[Path, dict] | None:
         """最新一版：文件名是定宽时间戳，字典序即时间序，不必解析全部版本。"""
         d = self.note_dir(note_id)

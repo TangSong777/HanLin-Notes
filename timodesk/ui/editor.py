@@ -10,14 +10,15 @@
 from __future__ import annotations
 
 import html
-import os
 import shutil
+import tempfile
 from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
 from PyQt5.QtCore import (
     QEvent,
+    QPersistentModelIndex,
     QRectF,
     QSignalBlocker,
     QSize,
@@ -80,6 +81,11 @@ from .widgets import AutoFadeScrollBar, human_time
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 
 
+def _image_paths(event) -> list[str]:
+    paths = (url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile())
+    return [path for path in paths if Path(path).suffix.lower() in IMAGE_EXTS]
+
+
 class ImageWall(QListWidget):
     """图片墙：可以拖入图片文件、Ctrl+V 粘贴、Delete 删除选中项。"""
 
@@ -102,20 +108,27 @@ class ImageWall(QListWidget):
     def _is_self_drag(self, e) -> bool:
         return e.source() is self and self._drag_row >= 0
 
+    def _accept_drag(self, event):
+        if not self.acceptDrops():
+            event.ignore()
+        elif self._is_self_drag(event):
+            event.acceptProposedAction()
+        elif _image_paths(event) and event.possibleActions() & Qt.CopyAction:
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls() or self._is_self_drag(e):
-            e.acceptProposedAction()
-            return
-        super().dragEnterEvent(e)
+        self._accept_drag(e)
 
     def dragMoveEvent(self, e):
-        if e.mimeData().hasUrls() or self._is_self_drag(e):
-            e.acceptProposedAction()
-            return
-        super().dragMoveEvent(e)
+        self._accept_drag(e)
 
     def _move_row(self, e) -> None:
         """内部重排：自己 take/insert，避免 QListWidget 序列化时丢掉 UserRole。"""
+        if not self.acceptDrops():
+            return
         src = self._drag_row
         row = self.indexAt(e.pos()).row()
         if row < 0:
@@ -132,21 +145,16 @@ class ImageWall(QListWidget):
         self.orderChanged.emit()
 
     def dropEvent(self, e):
-        if self._is_self_drag(e) and not e.mimeData().hasUrls():
+        if not self.acceptDrops():
+            e.ignore()
+            return
+        if self._is_self_drag(e):
             e.acceptProposedAction()
             self._move_row(e)
             return
-        if e.mimeData().hasUrls():
-            files = []
-            for url in e.mimeData().urls():
-                p = url.toLocalFile()
-                if p and Path(p).suffix.lower() in IMAGE_EXTS:
-                    files.append(p)
-            if files:
-                self.filesDropped.emit(files)
-            e.acceptProposedAction()
-            return
-        super().dropEvent(e)
+        self._accept_drag(e)
+        if e.isAccepted():
+            self.filesDropped.emit(_image_paths(e))
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.selectedItems():
@@ -160,9 +168,10 @@ class ImageWall(QListWidget):
 
 # ---------------------------------------------------------------- 基础控件
 class MarkdownEdit(QPlainTextEdit):
-    """正文编辑框：粘贴/拖入图片会发出 imageDropped。"""
+    """正文编辑框只接收支持的图片，其他内容交给原生文本框。"""
 
-    imageDropped = pyqtSignal(str)
+    imagesDropped = pyqtSignal(list)
+    imagePasted = pyqtSignal(QImage)
 
     def __init__(self, placeholder: str = "", parent=None):
         super().__init__(parent)
@@ -172,32 +181,30 @@ class MarkdownEdit(QPlainTextEdit):
         self.setFont(reading_font(self.font(), reading_size()))
 
     def insertFromMimeData(self, source):  # noqa: N802
-        if source.hasImage():
-            img = source.imageData()
-            if isinstance(img, QImage) and not img.isNull():
-                import tempfile
-
-                fd, path = tempfile.mkstemp(suffix=".png")
-                os.close(fd)
-                img.save(path, "PNG")
-                self.imageDropped.emit(path)
+        if self.isReadOnly():
+            return
+        if source.hasImage() and self.receivers(self.imagePasted):
+            image = source.imageData()
+            if isinstance(image, QPixmap):
+                image = image.toImage()
+            if isinstance(image, QImage) and not image.isNull():
+                self.imagePasted.emit(image)
                 return
         super().insertFromMimeData(source)
 
     def dragEnterEvent(self, e):  # noqa: N802
-        if e.mimeData().hasUrls():
-            urls = [u for u in e.mimeData().urls() if u.isLocalFile()]
-            if urls:
-                e.acceptProposedAction()
-                return
+        if not self.isReadOnly() and self.receivers(self.imagesDropped) and _image_paths(e):
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
+            return
         super().dragEnterEvent(e)
 
     def dropEvent(self, e):  # noqa: N802
-        if e.mimeData().hasUrls():
-            for u in e.mimeData().urls():
-                if u.isLocalFile():
-                    self.imageDropped.emit(u.toLocalFile())
-            e.acceptProposedAction()
+        files = _image_paths(e)
+        if files and self.receivers(self.imagesDropped) and not self.isReadOnly():
+            self.imagesDropped.emit(files)
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
             return
         super().dropEvent(e)
 
@@ -482,9 +489,14 @@ class NoteEditor(QWidget):
         self.status_bar.setFixedHeight(33)
         self.word_label = QLabel(objectName="WordLabel")
         self.save_state = QLabel(objectName="SaveState")
+        self.feedback = QLabel(objectName="SaveState")
+        self.feedback_timer = QTimer(self)
+        self.feedback_timer.setSingleShot(True)
+        self.feedback_timer.timeout.connect(self.feedback.clear)
         self.time_label = QLabel(objectName="TimeLabel")
         status.addWidget(self.word_label)
         status.addWidget(self.save_state)
+        status.addWidget(self.feedback)
         status.addStretch(1)
         status.addWidget(self.time_label)
         root.addWidget(self.status_bar)
@@ -562,7 +574,8 @@ class NoteEditor(QWidget):
         self.edit.document().contentsChange.connect(
             lambda pos, removed, added: self._search.edited(self.edit, pos, removed, added))
         self.edit.textChanged.connect(self._on_text_changed)
-        self.edit.imageDropped.connect(self._insert_image_file)
+        self.edit.imagesDropped.connect(self._add_images_from_files)
+        self.edit.imagePasted.connect(self._paste_image)
         self.edit_panel = self._text_panel(self.edit, "Markdown", "SourceSheet")
         self.preview = QTextBrowser(objectName="Preview")
         self.preview.setFont(reading_font(self.preview.font(), reading_size()))
@@ -1102,6 +1115,8 @@ class NoteEditor(QWidget):
         self.lib = lib
 
     def set_note(self, note: Note | None, focus: bool = True, *, defer_preview: bool = False):
+        self.feedback_timer.stop()
+        self.feedback.clear()
         previous_id = self.note.id if self.note else None
         self._preview_timer.stop()
         self._preview_stale = False
@@ -1398,20 +1413,27 @@ class NoteEditor(QWidget):
             }
         return n
 
-    def _on_wall_reordered(self, *args):
-        """拖动图片后把新顺序写回笔记（只在图库类型下有效）。"""
-        if not self.note or self.note.type != "gallery":
+    def _on_wall_reordered(self):
+        if self._readonly or not self.note or self.note.type != "gallery":
             return
-        order = []
-        for i in range(self.wall.count()):
-            item = self.wall.item(i)
-            rel = self._rel_of(item) if item else None
-            if rel:
-                order.append(rel)
+        order = [self.wall.item(i).data(Qt.UserRole + 1) for i in range(self.wall.count())]
         if len(order) == len(self.note.images) and order != self.note.images:
-            self.note.images = order
+            self._save_gallery(order, reload=False)
+
+    def _save_gallery(self, images: list[str], *, reload=True) -> bool:
+        previous = self.note.images
+        self.note.images = images
+        try:
             self.lib.save()
-            self.metaChanged.emit()
+        except OSError:
+            self.note.images = previous
+            self._reload_wall()
+            self._flash("图库保存失败，已恢复原来的图片和顺序")
+            return False
+        if reload:
+            self._reload_wall()
+        self.metaChanged.emit()
+        return True
 
     # ================= 图片墙 =================
     def _reload_wall(self):
@@ -1431,6 +1453,7 @@ class NoteEditor(QWidget):
                 except ValueError:
                     item.setText("无法读取图片")
             item.setData(Qt.UserRole, str(p))
+            item.setData(Qt.UserRole + 1, rel)
             item.setToolTip(Path(rel).name)
             self.wall.addItem(item)
         n = len(self.note.images)
@@ -1449,13 +1472,18 @@ class NoteEditor(QWidget):
         item = self.wall.itemAt(pos)
         if not item or not self.note:
             return
-        menu = QMenu(self)
+        menu = QMenu()
         a_view = menu.addAction("查看大图")
         a_save = menu.addAction("图片另存为…")
         a_copy = menu.addAction("复制图片")
-        menu.addSeparator()
-        a_remove = menu.addAction("移除这张图片")
-        act = menu.exec_(self.wall.mapToGlobal(pos))
+        a_remove = None
+        if not self._readonly:
+            menu.addSeparator()
+            a_remove = menu.addAction("移除这张图片")
+        index = QPersistentModelIndex(self.wall.indexAt(pos))
+        act = menu.exec_(self.wall.viewport().mapToGlobal(pos))
+        if not act or not index.isValid():
+            return
         if act is a_view:
             self._open_viewer(item)
         elif act is a_save:
@@ -1463,12 +1491,7 @@ class NoteEditor(QWidget):
         elif act is a_copy:
             self._copy_image(item)
         elif act is a_remove:
-            rel = self._rel_of(item)
-            if rel and rel in self.note.images:
-                self.note.images.remove(rel)
-                self.lib.save()
-            self._reload_wall()
-            self.metaChanged.emit()
+            self._remove_images([item])
 
     def _save_image(self, item: QListWidgetItem):
         src = item.data(Qt.UserRole)
@@ -1492,97 +1515,76 @@ class NoteEditor(QWidget):
             return
         QApplication.clipboard().setImage(img)
 
-    def _rel_of(self, item: QListWidgetItem) -> str | None:
-        p = item.data(Qt.UserRole)
-        if not p:
-            return None
-        for rel in self.note.images if self.note else []:
-            if str(self.lib.attachment_abspath(rel)) == p:
-                return rel
-        return None
-
     def _pick_images(self):
-        if not self.note:
+        if self._readonly or not self.note:
             return
+        note = self.note
         files, _ = QFileDialog.getOpenFileNames(self, "选择图片", "", "图片 (*.png *.jpg *.jpeg *.gif *.webp *.bmp)")
-        if not files:
-            return
-        for f in files:
-            self._add_image(f, reload=False)
-        self._reload_wall()
-        self.metaChanged.emit()
+        if files and self.note is note:
+            self._add_images_from_files(files)
 
-    def _add_images_from_files(self, files: list):
-        """拖进图片墙的文件。"""
-        if not self.note or self.note.type != "gallery" or not files:
-            return
-        for f in files:
-            self._add_image(f, reload=False)
-        self._reload_wall()
-        self.metaChanged.emit()
-
-    def _paste_wall_image(self):
-        """Ctrl+V：把剪贴板里的图片存进图库。"""
-        if not self.note or self.note.type != "gallery":
-            return
-        img = QApplication.clipboard().image()
-        if img.isNull():
-            self._flash("剪贴板里没有图片")
-            return
-        tmp = self.lib.root / "attachments" / f"_paste_{os.getpid()}.png"
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        if not img.save(str(tmp), "PNG"):
-            self._flash("图片保存失败")
-            return
+    def _add_images_from_files(self, files: list) -> bool:
+        if self._readonly or not self.note or self.note.type not in ("gallery", "article", "note"):
+            return False
+        paths = [path for path in map(Path, files) if path.suffix.lower() in IMAGE_EXTS]
+        if not paths:
+            return False
+        imported = []
         try:
-            self._add_image(str(tmp), reload=False)
-        finally:
+            for path in paths:
+                imported.append(self.lib.import_attachment(path))
+        except OSError:
+            self._flash("图片导入失败，请检查文件和保存位置")
+        else:
+            if self.note.type != "gallery":
+                links = [f"![图片](<{rel}>)" for rel in imported]
+                self.edit.textCursor().insertText("\n" + "\n".join(links) + "\n")
+                self.edit.setFocus()
+                return True
+            if self._save_gallery(self.note.images + imported):
+                return True
+        # import_attachment 为本次导入单独创建文件，失败时只回滚这批副本。
+        for rel in imported:
             try:
-                tmp.unlink()
+                self.lib.attachment_abspath(rel).unlink(missing_ok=True)
             except OSError:
                 pass
-        self._reload_wall()
-        self.metaChanged.emit()
-        self._flash("已粘贴图片")
+        return False
+
+    def _paste_wall_image(self):
+        if not self._readonly and self.note and self.note.type == "gallery":
+            self._paste_image(QApplication.clipboard().image())
+
+    def _paste_image(self, image: QImage):
+        if self._readonly or not self.note:
+            return
+        if image.isNull():
+            self._flash("剪贴板里没有图片")
+            return
+        try:
+            with tempfile.TemporaryDirectory(prefix="hanlin-paste-") as folder:
+                path = Path(folder) / "粘贴.png"
+                if not image.save(str(path), "PNG"):
+                    self._flash("图片保存失败")
+                    return
+                if self._add_images_from_files([path]):
+                    self._flash("已粘贴图片")
+        except OSError:
+            self._flash("临时图片处理失败")
 
     def _remove_selected_images(self):
-        """Delete：从图库里删掉选中的图片（文件留在附件目录）。"""
-        if not self.note or self.note.type != "gallery":
+        self._remove_images(self.wall.selectedItems())
+
+    def _remove_images(self, items):
+        if self._readonly or not self.note or self.note.type != "gallery":
             return
-        rels = [self._rel_of(it) for it in self.wall.selectedItems()]
-        rels = [r for r in rels if r]
-        if not rels:
-            return
-        for r in rels:
-            if r in self.note.images:
-                self.note.images.remove(r)
-        self.lib.save()
-        self._reload_wall()
-        self.metaChanged.emit()
+        rows = {self.wall.row(item) for item in items}
+        if rows:
+            self._save_gallery([rel for row, rel in enumerate(self.note.images) if row not in rows])
 
     def _flash(self, text: str, ms: int = 1200):
-        self.save_state.setText(text)
-        QTimer.singleShot(ms, lambda: self.save_state.setText(""))
-
-    def _insert_image_file(self, path: str):
-        if not self.note:
-            return
-        self._add_image(path)
-
-    def _add_image(self, path: str, reload: bool = True):
-        if self._readonly:
-            return
-        rel = self.lib.import_attachment(path)
-        if self.note.type == "gallery":
-            self.note.images.append(rel)
-            self.lib.save()
-            if reload:
-                self._reload_wall()
-                self.metaChanged.emit()
-        else:
-            cursor = self.edit.textCursor()
-            cursor.insertText(f"\n![图片]({rel})\n")
-            self.edit.setFocus()
+        self.feedback.setText(text)
+        self.feedback_timer.start(ms)
 
     # ================= 编辑器操作 =================
     def _wrap(self, left: str, right: str):
@@ -1656,8 +1658,7 @@ class NoteEditor(QWidget):
         from PyQt5.QtWidgets import QApplication
 
         QApplication.clipboard().setText(text or "")
-        self.save_state.setText("已复制")
-        QTimer.singleShot(1200, lambda: self.save_state.setText(""))
+        self._flash("已复制")
 
     # ================= 笔记操作 =================
     def _toggle_pin(self):
@@ -1727,7 +1728,8 @@ class NoteEditor(QWidget):
 
     def _toggle_todo(self, lineno: int):
         """把正文第 lineno 行的 [ ] / [x] 翻过来（保留撤销栈）。"""
-        if not self.note or self.edit.isReadOnly() or self._readonly or not 0 <= lineno < self.edit.blockCount():
+        if (not self.note or self.edit.isReadOnly() or self._readonly
+                or not 0 <= lineno < self.edit.blockCount()):
             return
         block = self.edit.document().findBlockByNumber(lineno)
         m = TASK_RE.match(block.text())
@@ -1856,8 +1858,12 @@ class NoteEditor(QWidget):
         self.format_tools.setEnabled(not ro)
         for field in (self.date_type, self.date_year, self.date_month, self.date_day, self.date_lunar):
             field.setEnabled(not ro)
-        self.add_images_button.setEnabled(not ro)
+        for button in (self.btn_pin, self.btn_color, self.btn_remind, self.add_images_button):
+            button.setEnabled(not ro)
+        self.wall.setDragEnabled(not ro)
         self.wall.setAcceptDrops(not ro)
+        # 静态图标布局单独关掉了视口的 drop 开关，文件实际落在视口上。
+        self.wall.viewport().setAcceptDrops(not ro)
         status = "正文读取异常 · 只读" if self.note.id in self.lib.unreadable else "回收站 · 只读"
         self.save_state.setText(status if ro else "")
 

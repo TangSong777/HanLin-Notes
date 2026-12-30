@@ -3,9 +3,12 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, ".")
-from PyQt5.QtGui import QColor, QImage, QPainter
+from PyQt5.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+from PyQt5.QtGui import QColor, QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPainter
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 from timodesk.render import render
@@ -54,8 +57,16 @@ app.processEvents()
 check("墙是 ImageWall", isinstance(ed.wall, ImageWall))
 check("初始没有图片", len(g.images) == 0)
 
-# 拖入
-ed._add_images_from_files(srcs)
+# 从视口发送完整拖放，避免只测试后端导入方法而漏掉视口禁用的问题。
+mime = QMimeData()
+mime.setUrls([QUrl.fromLocalFile(str(Path(src).absolute())) for src in srcs])
+actions = (Qt.CopyAction | Qt.MoveAction, mime, Qt.LeftButton, Qt.NoModifier)
+events = (QDragEnterEvent(QPoint(30, 35), *actions), QDragMoveEvent(QPoint(30, 35), *actions),
+          QDropEvent(QPointF(30, 35), *actions))
+for event in events:
+    QApplication.sendEvent(ed.wall.viewport(), event)
+check("图片墙的视口接收文件并明确复制", all(event.isAccepted() and event.dropAction() == Qt.CopyAction
+                                    for event in events))
 app.processEvents()
 check("拖入后两张", len(g.images) == 2)
 check("墙显示两张", ed.wall.count() == 2)
@@ -125,6 +136,43 @@ before = len(g.images)
 ed._paste_wall_image()
 app.processEvents()
 check("空剪贴板不增图", len(g.images) == before)
+
+
+# 批量导入只提交一次，出错时恢复图库、磁盘与原文件。
+prior = list(g.images)
+old_files = set(lib.attachments_dir.iterdir())
+with patch.object(lib, "save", side_effect=OSError("busy")):
+    ed._add_images_from_files(srcs)
+    check("索引失败保留旧图库和附件集", prior == g.images and old_files == set(lib.attachments_dir.iterdir()))
+    ed.wall.setCurrentRow(0)
+    ed._remove_selected_images()
+    check("移除失败时恢复原顺序", prior == g.images and ed.wall.count() == len(prior))
+ed._add_images_from_files([srcs[0], "missing.png"])
+check("批量复制失败回滚已导入的副本", prior == g.images and old_files == set(lib.attachments_dir.iterdir()))
+with patch.object(lib, "save", wraps=lib.save) as save:
+    ed._add_images_from_files(srcs)
+    check("批量导入只写一次索引", save.call_count == 1 and len(g.images) == len(prior) + 2)
+
+lib.delete_note(g.id)
+ed._flash("上一条提示", 10)
+ed.set_note(g)
+ed.wall.setCurrentRow(0)
+old_images = list(g.images)
+QTest.keyClick(ed.wall, Qt.Key_Delete)
+QTest.keyClick(ed.wall, Qt.Key_Backspace)
+ed._add_images_from_files(srcs)
+ed._paste_wall_image()
+QTest.qWait(40)
+check("回收站的图库保留原图和顺序", old_images == g.images and Library(base).load().notes[g.id].images == old_images)
+check("回收站的图库禁止拖动、置顶与标色", not ed.wall.dragEnabled() and not ed.wall.viewport().acceptDrops()
+      and not ed.btn_pin.isEnabled() and not ed.btn_color.isEnabled())
+check("旧操作提示不清空只读状态", "只读" in ed.save_state.text() and not ed.feedback.text())
+ed._flash("临时反馈", 10)
+QTest.qWait(40)
+check("临时反馈到期不清空只读状态", "只读" in ed.save_state.text() and not ed.feedback.text())
+lib.restore_note(g.id)
+ed.set_note(g)
+check("恢复后能再次拖动和操作", ed.wall.dragEnabled() and ed.wall.viewport().acceptDrops() and ed.btn_pin.isEnabled())
 
 for p in srcs:
     Path(p).unlink(missing_ok=True)

@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from .history import NoteHistory
+from .transfer import attachment_names
 from .vault import Vault, VaultError
 # 笔记类型：与外部导出格式的 type 名称一致
 INBOX_TOPIC = "（未分类）"
@@ -1199,74 +1200,113 @@ class Library:
         src = Path(src)
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d%H%M%S")
-        name = f"{stamp}__{src.name}"
-        dst = self.attachment_path(name)
-        i = 1
-        while dst.exists():
-            dst = self.attachment_path(f"{stamp}__{i}__{src.name}")
-            i += 1
-        shutil.copy2(src, dst)
+        # 独占创建，避免同时导入同名文件时覆盖前一个副本。
+        number = 0
+        with src.open("rb") as source:
+            while True:
+                prefix = f"{stamp}__{number}__" if number else f"{stamp}__"
+                dst = self.attachment_path(prefix + src.name)
+                try:
+                    output = dst.open("xb")
+                    break
+                except FileExistsError:
+                    number += 1
+            try:
+                with output:
+                    shutil.copyfileobj(source, output)
+            except OSError:
+                dst.unlink(missing_ok=True)
+                raise
         return f"attachments/{dst.name}"
 
-    def referenced_attachments(self) -> set[str]:
-        """所有笔记正文与图库里引用到的附件文件名。"""
-        used: set[str] = set()
-        for n in self.notes.values():
-            for img in n.images:
-                used.add(Path(img.replace("\\", "/")).name)
-            text = self.content(n.id)
-            for m in re.findall(r"attachments/([^)\]\s\"'<>]+)", text):
-                used.add(m)
-        return used
+    def _attachment_files(self) -> dict[str, Path]:
+        if not self.attachments_dir.is_dir():
+            return {}
+        return {p.name.casefold(): p for p in self.attachments_dir.iterdir()
+                if p.is_file() and not p.is_symlink()}
 
-    def audit(self) -> dict:
-        """体检：正文文件缺失 / 引用到但磁盘上没有的附件 / 没人引用的附件。"""
-        missing_md: list[tuple[str, str]] = []
-        missing_att: list[str] = []
-        for n in self.notes.values():
-            if not (self.notes_dir / f"{n.id}.md").exists():
-                missing_md.append((n.id, n.display_title(self.content(n.id)) or "（空白笔记）"))
-            for name in self._ref_names(n):
-                if not self.attachment_path(name).exists() and name not in missing_att:
-                    missing_att.append(name)
-        return {
-            "missing_md": missing_md,
-            "missing_attachments": missing_att,
-            "unused_attachments": self.unused_attachments(),
-            "notes": len(self.notes),
-            "attachments": len([p for p in self.attachments_dir.iterdir() if p.is_file()])
-            if self.attachments_dir.exists()
-            else 0,
-        }
-
-    def _ref_names(self, n: Note) -> set[str]:
-        names = {Path(img.replace("\\", "/")).name for img in n.images}
-        text = self.content(n.id)
-        names.update(re.findall(r"attachments/([^)\]\s\"'<>]+)", text))
+    @staticmethod
+    def _references(content, images, description, available):
+        names = {Path(image.replace("\\", "/")).name for image in images}
+        names.update(attachment_names(content, available))
+        if description:
+            names.update(attachment_names(description, available))
         return names
 
-    def unused_attachments(self) -> list[str]:
-        """attachments/ 里没被任何笔记引用的文件（粘贴后删掉引用会留下）。"""
-        if not self.attachments_dir.exists():
-            return []
-        used = self.referenced_attachments()
-        out = []
-        for p in sorted(self.attachments_dir.iterdir()):
-            if p.is_file() and p.name not in used:
-                out.append(p.name)
-        return out
+    def referenced_attachments(self) -> set[str]:
+        """当前正文、说明和图库使用的附件，含归档和回收站。"""
+        available = {key: path.name for key, path in self._attachment_files().items()}
+        return self._current_references(available)
 
-    def purge_attachments(self, names: list[str]) -> int:
-        n = 0
-        for name in names:
-            p = self.attachment_path(Path(name).name)
+    def _current_references(self, available):
+        used = set()
+        for note in self.notes.values():
+            used.update(self._references(self.content(note.id), note.images, note.description, available))
+        return used
+
+    def audit(self, *, snapshots=()) -> dict:
+        """检查当前引用，保留历史版本、撤销与重做仍能恢复的附件。"""
+        files = self._attachment_files()
+        available = {key: path.name for key, path in files.items()}
+        bodies = {p.name.casefold() for p in self.notes_dir.iterdir()} if self.notes_dir.is_dir() else set()
+        missing_md = [(n.id, n.display_title(self.content(n.id)) or "（空白笔记）")
+                      for n in self.notes.values() if f"{n.id}.md".casefold() not in bodies]
+        current = self._current_references(available)
+        missing = sorted(name for name in current if name.casefold() not in files)
+        used = {name.casefold() for name in current}
+        incomplete = bool(self.load_error or self.unreadable or self.bad_files or missing_md)
+
+        def protect(content, fields):
+            refs = self._references(content, fields.get("images", []), fields.get("description"), available)
+            used.update(name.casefold() for name in refs)
+
+        if files.keys() - used:
             try:
-                if p.is_file():
-                    p.unlink()
-                    n += 1
+                for data in self.history.iter_snapshots():
+                    protect(data.get("content", ""), data.get("fields", {}))
+                for snapshot in snapshots:
+                    for nid, fields in snapshot.notes.items():
+                        protect(snapshot.contents.get(nid, ""), fields)
+            except (OSError, ValueError, TypeError, AttributeError, VaultError):
+                incomplete = True
+
+        return {
+            "missing_md": missing_md,
+            "missing_attachments": missing,
+            "unused_attachments": sorted(files[key].name for key in files.keys() - used),
+            "incomplete": incomplete,
+            "notes": len(self.notes),
+            "attachments": len(files),
+        }
+
+    def unused_attachments(self, *, snapshots=()) -> list[str]:
+        report = self.audit(snapshots=snapshots)
+        return [] if report["incomplete"] else report["unused_attachments"]
+
+    def purge_attachments(self, names: list[str], *, snapshots=()) -> int:
+        """确认框打开期间可能有新的引用，只删除仍未使用的原候选文件。"""
+        candidates = set(names).intersection(self.unused_attachments(snapshots=snapshots))
+        if not candidates:
+            return 0
+        # 资料目录也允许外部编辑。删除前核对磁盘正文，覆盖窗口打开后新增的引用。
+        available = {key: path.name for key, path in self._attachment_files().items()}
+        try:
+            for path in self.notes_dir.glob("*.md"):
+                candidates.difference_update(attachment_names(self._load_text(path), available))
+                if not candidates:
+                    return 0
+        except (OSError, ValueError, VaultError):
+            return 0
+        count = 0
+        for name in candidates:
+            path = self.attachment_path(name)
+            try:
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
+                    count += 1
             except OSError:
                 pass
-        return n
+        return count
 
     def attachment_abspath(self, rel: str) -> Path:
         rel = rel.replace("\\", "/")
