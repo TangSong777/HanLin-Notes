@@ -66,6 +66,36 @@ with patch.object(w2, "_show_note_actions") as actions:
     check("键盘菜单操作当前笔记并贴在卡片旁",
           actions.call_count == 2 and all(call.args == (n2, anchor) for call in actions.call_args_list))
 
+# 静默登录期间不创建旧库的卡片、预览，也不把未显示的空窗口写回。
+w2._open_grid_note(w2.note_list.currentItem())
+w2._save_view()
+w2._save_geometry()
+saved = w2.settings.data.copy()
+hidden = MainWindow(lib, silent=True, settings=w2.settings)
+check("静默启动共用同一份配置", hidden.settings is w2.settings and hidden.autosync.settings is w2.settings)
+app.processEvents()
+check("静默登录暂缓列表和正文", not hidden.isVisible() and hidden.note_list.count() == 0
+      and hidden.editor.note is None and not hidden.editor.preview.toPlainText())
+hidden.move(30, 40)
+hidden.close()
+silent = MainWindow(lib, silent=True)
+check("未显示就退出仍保留视图和窗口位置", silent.settings.data == saved)
+lib.set_content(n2.id, "同步后买菜")
+lib.save()
+silent._reload_library()
+check("同步后仍等待唤回", silent.note_list.count() == 0 and silent.editor.note is None)
+with patch.object(silent.editor, "_refresh_preview", wraps=silent.editor._refresh_preview) as render:
+    silent.show()
+    app.processEvents()
+    check("首次显示恢复最新主题和正文", silent.view == ("topic", t2.id)
+          and silent.workspace.currentWidget() is silent.document_page
+          and silent.editor.note.id == n2.id and "同步后买菜" in silent.editor.preview.toPlainText())
+    silent.hide()
+    silent.show()
+    app.processEvents()
+    check("重复唤回只渲染一次", render.call_count == 1)
+silent.close()
+
 # 切到归档视图后再开
 w2.select_nav("archived")
 app.processEvents()

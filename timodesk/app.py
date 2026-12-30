@@ -421,8 +421,7 @@ def _run_primary(app, root, settings, instance, *, silent=False):
     except Exception:
         purged = 0
 
-    win = MainWindow(lib, startup=startup)
-    win.settings = settings
+    win = MainWindow(lib, startup=startup, silent=silent, settings=settings)
     tray = TrayIcon(win)
     win.tray = tray
     tray.show()

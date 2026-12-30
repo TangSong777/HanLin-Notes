@@ -93,7 +93,7 @@ SWP_RECALCULATE_FRAME = 0x0037  # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAM
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, lib: Library, parent=None, *, startup=None):
+    def __init__(self, lib: Library, parent=None, *, startup=None, silent=False, settings: Settings | None = None):
         super().__init__(parent)
         self.lib = lib
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window | Qt.WindowSystemMenuHint
@@ -108,8 +108,9 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(820, 460)
         self.tray = None
         self.setAcceptDrops(True)
-        self.settings = Settings(self.lib.root)
+        self.settings = settings if settings is not None else Settings(self.lib.root)
         self.startup = startup
+        self._restore_pending = silent
         self.sort_mode = self.settings.get("sort_mode", "created")
         self.topic_filter = self.settings.get("topic_filter", "active")
         if self.topic_filter not in ("active", "archived", "all"):
@@ -134,8 +135,8 @@ class MainWindow(QMainWindow):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(220)
         self._search_timer.timeout.connect(self._apply_search)
-        self.refresh_topics()
-        self._restore_view()
+        if not self._restore_pending:
+            self._restore_view()
         from ..autosync import AutoSync
 
         self.autosync = AutoSync(self, self.settings, self.lib)
@@ -909,11 +910,11 @@ class MainWindow(QMainWindow):
         if kind == "topic" and self._topic_visible(topic):
             self.view = ("topic", topic_id)
             row = -1
-            self.refresh_topics()
         else:
             kind = kind if kind in ("all", "archived", "trash") else "all"
             self.view = (kind, None)
             row = 0 if kind == "all" else -1
+        self.refresh_topics()
         self.nav.blockSignals(True)
         self.nav.setCurrentRow(row)
         self.nav.blockSignals(False)
@@ -2139,9 +2140,10 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             error(self, "重新读取笔记库失败", f"{exc}")
             return
-        self.view = ("all", None)
-        self.refresh_topics()
-        self.select_nav("all")
+        if not self._restore_pending:
+            self.view = ("all", None)
+            self.refresh_topics()
+            self.select_nav("all")
         self._toast("笔记库已更新")
 
     def _toast(self, text: str, ms: int = 1600):
@@ -2311,8 +2313,9 @@ class MainWindow(QMainWindow):
             return
         if not keep_running and getattr(self, "autosync", None) is not None:
             self.autosync.stop()
-        self._save_geometry()
-        self._save_view()
+        if not self._restore_pending:
+            self._save_geometry()
+            self._save_view()
         if keep_running:
             e.ignore()
             self.hide()
@@ -2381,6 +2384,10 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, e):  # noqa: N802
         super().showEvent(e)
+        if self._restore_pending:
+            # 静默登录到唤回之间可能同步过笔记库，首次显示时按当前数据恢复。
+            self._restore_pending = False
+            self._restore_view()
         self._enable_native_resize()
         self._apply_frame()
         self.title_bar.sync_max_button()
