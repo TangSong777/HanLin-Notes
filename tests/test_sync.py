@@ -1080,11 +1080,17 @@ class TestCredentialProtection(SyncTestBase):
                 any("未加密" in warning or "文件权限" in warning for warning in a.warnings),
                 "退化为仅文件权限保护时必须明确报出：" + repr(a.warnings),
             )
-        # 权限收紧可用（Windows 上走 icacls；POSIX 上 chmod）
-        self.assertTrue(syncmod._harden_path(path, False))
+        # File protection follows the process user, even without account names.
+        with patch.dict(os.environ, {"USERNAME": "", "USER": "", "USERDOMAIN": ""}):
+            self.assertTrue(syncmod._harden_path(path, False))
+        self.assertFalse(syncmod._harden_path(path.with_suffix(".missing"), False))
 
         store = CredentialStore(str(path))
         data = store.load()
+        with patch.object(syncmod, "_harden_path", wraps=syncmod._harden_path) as harden:
+            store.save(data)
+        self.assertFalse(any(call.args[1] for call in harden.call_args_list))
+        self.assertEqual(store.load(), data)
         key = normalize_server_url(self.server.base_url)
         self.assertEqual(data[key]["token"], token)
         self.assertEqual(data[key]["deviceId"], a.device_id)

@@ -74,7 +74,6 @@ import shutil
 import socket
 import ssl
 import stat
-import subprocess
 import tempfile
 import time
 import urllib.parse
@@ -948,35 +947,51 @@ class _DPAPI:
                 self._kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
 
 
-def _current_user_spec() -> str | None:
-    user = os.environ.get("USERNAME") or os.environ.get("USER")
-    if not user:
-        return None
-    domain = os.environ.get("USERDOMAIN")
-    if domain:
-        return f"{domain}\\{user}"
-    return user
-
-
-def _run_icacls(args: list[str]) -> bool:
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        proc = subprocess.run(
-            args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
-            creationflags=creationflags,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0
-
-
 def _harden_windows_path(path: Path, is_dir: bool) -> bool:
-    """用 icacls 移除继承并只授予当前用户完全控制；失败返回 False。"""
-    user = _current_user_spec()
-    if not user:
+    """Apply a protected DACL for the process user without launching a helper."""
+    info = path.lstat()
+    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or is_dir != stat.S_ISDIR(info.st_mode):
         return False
-    grant = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
-    return _run_icacls(["icacls", str(path), "/inheritance:r", "/grant:r", grant])
+
+    api = ctypes.WinDLL("advapi32")
+    pointer = ctypes.c_void_p
+    dword = _wt.DWORD
+    query = api.GetTokenInformation
+    query.argtypes = [_wt.HANDLE, ctypes.c_int, pointer, dword, ctypes.POINTER(dword)]
+    query.restype = _wt.BOOL
+    # GetCurrentProcessToken() is a Windows 10 pseudo-handle. TOKEN_USER
+    # begins with the SID pointer, whose storage lives in the same buffer.
+    process_token = _wt.HANDLE(-4)
+    token_user = 1
+    size = dword()
+    query(process_token, token_user, None, 0, ctypes.byref(size))
+    if not size.value:
+        return False
+    user = ctypes.create_string_buffer(size.value)
+    if not query(process_token, token_user, user, len(user), ctypes.byref(size)):
+        return False
+    sid = pointer.from_buffer(user)
+
+    initialize = api.InitializeAcl
+    initialize.argtypes = [pointer, dword, dword]
+    initialize.restype = _wt.BOOL
+    allow = api.AddAccessAllowedAceEx
+    allow.argtypes = [pointer, dword, dword, dword, pointer]
+    allow.restype = _wt.BOOL
+    # One entry with the user's SID fits in the token buffer size plus
+    # the ACL and access entry headers.
+    acl = ctypes.create_string_buffer(len(user) + 16)
+    revision = 2  # ACL_REVISION
+    inherit = 0x03 if is_dir else 0  # OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    file_all_access = 0x1F01FF
+    if not initialize(acl, len(acl), revision) or not allow(acl, revision, inherit, file_all_access, sid):
+        return False
+    apply = api.SetNamedSecurityInfoW
+    apply.argtypes = [_wt.LPWSTR, ctypes.c_int, dword, pointer, pointer, pointer, pointer]
+    apply.restype = dword
+    protected_dacl = 0x80000004  # PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    file_object = 1
+    return apply(str(path), file_object, protected_dacl, None, None, acl, None) == 0
 
 
 def _harden_path(path: Path, is_dir: bool) -> bool:
@@ -1075,7 +1090,9 @@ class CredentialStore:
             parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise SyncError(f"无法创建凭据目录：{parent}", code="credential_dir_failed") from exc
-        if not _harden_path(parent, True) and not self._permission_warned:
+        # Only the dedicated application directory belongs to this store.
+        # A caller can place a custom credential file in a shared folder.
+        if parent == default_credential_path().parent and not _harden_path(parent, True) and not self._permission_warned:
             self._permission_warned = True
             self.warnings.append(f"无法收紧凭据目录权限：{parent}")
         tmp_path: Path | None = None
@@ -1083,10 +1100,10 @@ class CredentialStore:
             fd, tmp_name = tempfile.mkstemp(dir=str(parent), prefix=".sync-cred-", suffix=".tmp")
             tmp_path = Path(tmp_name)
             with os.fdopen(fd, "wb") as handle:
+                _harden_path(tmp_path, False)
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            _harden_path(tmp_path, False)
             os.replace(str(tmp_path), str(self.path))
             tmp_path = None
         except OSError as exc:
