@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from PyQt5.QtCore import (
     QEvent,
+    QItemSelectionModel,
     QPoint,
     QRectF,
     QSignalBlocker,
@@ -174,6 +175,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(commands)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
+        self._search_composing = False
         self.search = QLineEdit(objectName="Search")
         self.search.setAccessibleName("全库搜索")
         self.search.setPlaceholderText("搜索笔记    Ctrl+F")
@@ -184,9 +186,7 @@ class MainWindow(QMainWindow):
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._on_search_changed)
         self.search.returnPressed.connect(self._open_search_result)
-        esc_search = QShortcut(QKeySequence("Escape"), self.search)
-        esc_search.setContext(Qt.WidgetShortcut)
-        esc_search.activated.connect(self._reset_search)
+        self.search.installEventFilter(self)
         row.addWidget(self.search, 1)
         row.addStretch(1)
 
@@ -580,6 +580,8 @@ class MainWindow(QMainWindow):
         self.note_list.setResizeMode(QListView.Adjust)
         self.note_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self._note_wheel = SmoothWheel(self.note_list, wheel_scale=0.65, wheel_duration=160)
+        self._pending_reveal = None
+        self.note_list.verticalScrollBar().rangeChanged.connect(self._reveal_pending_card, Qt.QueuedConnection)
         self.note_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.note_list.setUniformItemSizes(True)
         self.note_list.setLayoutMode(QListView.Batched)
@@ -591,6 +593,7 @@ class MainWindow(QMainWindow):
         self.note_list.customContextMenuRequested.connect(self._note_menu)
         self.note_list.currentRowChanged.connect(self._on_note_changed)
         self.note_list.itemSelectionChanged.connect(self._sync_batch_actions)
+        self.note_list.installEventFilter(self)
         self.note_list.openRequested.connect(self._open_grid_note)
         self.note_list.deleteRequested.connect(self._on_notes_delete_key)
         panel.addWidget(self.note_list, 1)
@@ -675,6 +678,11 @@ class MainWindow(QMainWindow):
         note = self.lib.notes.get(item.data(Qt.UserRole)) if item is not None else None
         if note is None or not self.save_now():
             return
+        if self.search.text().strip() != self._search_buf:
+            # Refreshing destroys the old QListWidgetItem. Only the original note can be opened.
+            if not self._apply_search(select_id=note.id) or self.editor.note is not note:
+                self.search.setFocus()
+                return
         if self.editor.note is not note:
             self.editor.set_note(note, focus=False)
         self._open_document()
@@ -702,17 +710,64 @@ class MainWindow(QMainWindow):
             self.note_list.setFocus()
         return True
 
-    def _open_search_result(self):
-        if not self.search.text().strip():
+    def eventFilter(self, watched, event):  # noqa: N802
+        if watched is self.search:
+            if event.type() == QEvent.InputMethod:
+                self._search_composing = bool(event.preeditString())
+            elif event.type() == QEvent.FocusOut:
+                self._search_composing = False
+            elif event.type() == QEvent.KeyPress and not self._search_composing and not event.modifiers():
+                if event.key() in (Qt.Key_Up, Qt.Key_Down):
+                    self._focus_result(last=event.key() == Qt.Key_Up)
+                    return True
+                if event.key() == Qt.Key_Escape:
+                    self._reset_search()
+                    return True
+        elif watched is self.note_list and self._search_buf and event.type() == QEvent.KeyPress and not event.modifiers():
+            if event.key() == Qt.Key_Up and self.note_list.currentRow() == 0:
+                self._focus_search()
+                return True
+            if event.key() == Qt.Key_Escape:
+                self._reset_search()
+                return True
+        return super().eventFilter(watched, event)
+
+    def _focus_search(self):
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _focus_result(self, *, last=False):
+        if not self._show_library():
             return
-        if self._search_timer.isActive():
-            self._search_timer.stop()
-            self._apply_search()
+        if self.search.text().strip() != self._search_buf and not self._apply_search(last=last):
+            return
+        count = self.note_list.count()
+        if not count:
+            return
+        row = count - 1 if last else 0
+        if self.note_list.currentRow() != row:
+            self._set_grid_row(row)
+        self.note_list.setFocus()
+        self._smooth_scroll_to(row, ms=0)
+
+    def _set_grid_row(self, row):
+        if self.selection_button.isChecked():
+            self.note_list.setCurrentRow(row, QItemSelectionModel.NoUpdate)
+        else:
+            self.note_list.setCurrentRow(row)
+
+    def _open_search_result(self):
+        if self._search_composing or not self.search.text().strip():
+            return
+        if self.selection_button.isChecked():
+            self._focus_result()
+            return
+        if self.search.text().strip() != self._search_buf and not self._apply_search():
+            return
         self._open_grid_note(self.note_list.currentItem())
 
     def _reset_search(self):
         self._clear_search(focus=True)
-        self._apply_search()
 
     def _toggle_selection_mode(self, selecting):
         self.note_list.open_on_click = not selecting
@@ -725,7 +780,12 @@ class MainWindow(QMainWindow):
     def _sync_batch_actions(self):
         count = len(self.note_list.selectedItems())
         self.batch_button.setText(f"{count} 条已选")
-        self.batch_button.setVisible(count > 1 or (self.selection_button.isChecked() and count > 0))
+        selecting = count > 1 or self.selection_button.isChecked()
+        self.batch_button.setVisible(selecting and count > 0)
+        delegate = self.note_list.itemDelegate()
+        if delegate.show_checks != selecting:
+            delegate.show_checks = selecting
+            self.note_list.viewport().update()
 
     def _show_batch_actions(self):
         pos = self.batch_button.mapToGlobal(QPoint(0, self.batch_button.height()))
@@ -742,7 +802,7 @@ class MainWindow(QMainWindow):
             ("Ctrl+N", self.new_note),
             ("Ctrl+Shift+N", self.new_topic),
             ("Ctrl+F", self._find_in_context),
-            ("Ctrl+Shift+F", lambda: self.search.setFocus()),
+            ("Ctrl+Shift+F", self._focus_search),
             ("Ctrl+S", self.save_now),
             ("Ctrl+E", self._toggle_preview),
             ("Ctrl+Shift+E", self._show_edit_mode),
@@ -942,15 +1002,20 @@ class MainWindow(QMainWindow):
         切换视图时由调用方负责重载列表（focus=False）；按 Esc 时这里直接把
         当前视图的列表恢复出来，否则列表会停在搜索结果上。
         """
-        had = bool(self._search_buf) or bool(self.search.text())
-        self._search_buf = ""
+        had_results = bool(self._search_buf)
+        if focus and had_results and not self.save_now():
+            return
         self._search_timer.stop()
-        self.editor.set_highlight("")
+        self._search_buf = ""
         self.search.clear()
+        self.editor.set_highlight("")
         if focus:
-            self.note_list.setFocus()
-            if had:
+            if had_results:
                 self._reload_notes()
+            if self.workspace.currentWidget() is self.document_page:
+                self.editor.focus_document()
+            else:
+                (self.note_list if self.note_list.count() else self.nav).setFocus()
 
     def _on_nav_changed(self, row: int):
         if row < 0:
@@ -1188,7 +1253,8 @@ class MainWindow(QMainWindow):
         state = "archived" if (t and t.state == "archived") else "active"
         return self.lib.topic_notes(tid, state=state, order=order)
 
-    def _reload_notes(self, select_id: str | None = None, animate: bool = False, *, preserve_scroll: bool = False):
+    def _reload_notes(self, select_id: str | None = None, animate: bool = False, *,
+                      preserve_scroll: bool = False, result_row: int | None = None):
         kind, tid = self.view
         scroll = self.note_list.verticalScrollBar().value()
         title = "全部笔记"
@@ -1208,8 +1274,12 @@ class MainWindow(QMainWindow):
                 self.lib.sort_notes(notes, order)
         else:
             notes = self._current_notes()
-        target = select_id or (self.editor.note.id if self.editor.note else None)
+        target = select_id
+        if result_row is None and not target and self.editor.note:
+            target = self.editor.note.id
         found = next((row for row, note in enumerate(notes) if note.id == target), -1) if target else -1
+        if found < 0 and result_row is not None and notes:
+            found = len(notes) - 1 if result_row == -1 else 0
         next_note = notes[found] if found >= 0 else None
         if next_note is not self.editor.note and not self.save_now():
             return
@@ -1228,6 +1298,7 @@ class MainWindow(QMainWindow):
             self.btn_sort.setText("最近创建")
             self.btn_sort.setToolTip("全部笔记按创建时间倒序排列")
 
+        self._pending_reveal = None
         self.note_list.blockSignals(True)
         self.note_list.setUpdatesEnabled(False)
         try:
@@ -1266,7 +1337,7 @@ class MainWindow(QMainWindow):
 
         if found >= 0:
             self.note_list.blockSignals(True)
-            self.note_list.setCurrentRow(found)
+            self._set_grid_row(found)
             self.note_list.blockSignals(False)
             if select_id:
                 self._smooth_scroll_to(found)
@@ -1292,13 +1363,27 @@ class MainWindow(QMainWindow):
             self.note_list.reveal_cards()
         self._sync_batch_actions()
 
+    def _reveal_pending_card(self):
+        if self._pending_reveal is None:
+            return
+        row = self._pending_reveal
+        self._pending_reveal = None
+        if row == self.note_list.currentRow():
+            self._smooth_scroll_to(row, ms=0)
+
     def _smooth_scroll_to(self, row: int, ms: int = BASE):
         """选中项不在视野里时平滑滚过去，而不是瞬间跳。"""
         item = self.note_list.item(row)
         if item is None:
             return
+        self._pending_reveal = None
         rect = self.note_list.visualItemRect(item)
         if not rect.isValid():
+            # Batched layout extends the scroll range as more cards become available.
+            self._pending_reveal = row
+            return
+        if not ms:
+            self.note_list.scrollToItem(item)
             return
         if self.note_list.viewport().rect().contains(rect):
             return
@@ -1731,28 +1816,30 @@ class MainWindow(QMainWindow):
         ):
             editor.show_find()
         else:
-            self.search.setFocus()
+            self._focus_search()
 
     def _on_search_changed(self, text: str):
         term = text.strip()
         if term == self._search_buf:
+            self._search_timer.stop()
             return
         if not self._show_library():
             with QSignalBlocker(self.search):
                 self.search.setText(self._search_buf)
             return
-        self._search_buf = term
+        # The applied query must continue to describe the cards on screen until the refresh.
         self._search_timer.start()
 
-    def _apply_search(self):
+    def _apply_search(self, *, last=False, select_id=None) -> bool:
         self._search_timer.stop()
+        if not self.save_now():
+            return False
         term = self.search.text().strip()
         self._search_buf = term
-        self.editor.set_highlight(term if term else "")
-        self._reload_notes(animate=True)
-        # 搜索后预选第一条。回车直接打开并显示正文中的匹配。
-        if term and self.note_list.count():
-            self.note_list.setCurrentRow(0)
+        self.editor.set_highlight(term)
+        result_row = (-1 if last else 0) if term else None
+        self._reload_notes(select_id=select_id, animate=True, result_row=result_row)
+        return True
 
     # ---------------- 数据操作 ----------------
     # ---------------- 拖拽导入 ----------------

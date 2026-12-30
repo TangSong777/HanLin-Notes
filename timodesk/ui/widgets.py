@@ -89,6 +89,7 @@ class NoteCardDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self.lib = lib
         self.show_topic = False
+        self.show_checks = False
         self.term = ""  # 搜索词：命中处会在摘要里刷底色
         self._cover_refresh = 0
         self._covers: OrderedDict[Path, tuple[int, tuple[int, int, int, int] | None, QPixmap | None]] = OrderedDict()
@@ -137,6 +138,7 @@ class NoteCardDelegate(QStyledItemDelegate):
 
         card = QRectF(option.rect).adjusted(5, 3, -8, -11)
         selected = bool(option.state & QStyle.State_Selected)
+        focused = bool(option.state & QStyle.State_HasFocus)
         hovered = bool(option.state & QStyle.State_MouseOver)
         tracker = getattr(grid, "hover", None) if isinstance(grid, NoteList) else None
         hv = tracker.progress_for(index.row()) if tracker is not None else (1.0 if hovered else 0.0)
@@ -146,7 +148,9 @@ class NoteCardDelegate(QStyledItemDelegate):
         painter.drawRoundedRect(card.translated(0, 2 + round(hv)), 11, 11)
         painter.setBrush(mix(C["card"], C["hover_bg"], 0.55 * hv))
         border = mix(C["card_border"], C["accent"], 0.65 * hv)
-        painter.setPen(QPen(QColor(C["accent"]) if selected else border, 1.2 if selected else 1))
+        if selected or focused:
+            border = QColor(C["accent"])
+        painter.setPen(QPen(border, 1.8 if focused else 1.2 if selected else 1))
         painter.drawRoundedRect(card, 11, 11)
 
         left, top = round(card.left() + 15), round(card.top() + 12)
@@ -171,7 +175,7 @@ class NoteCardDelegate(QStyledItemDelegate):
         painter.drawText(QRect(left + 33, top, right - left - 80, 26), Qt.AlignVCenter | Qt.AlignLeft,
                          TYPE_LABELS.get(kind, "笔记"))
         status_x = right - 16
-        for show, name in ((selected, "select"), (bool(note.pinned_at), "pin"), (bool(note.remind_at), "clock")):
+        for show, name in ((selected and self.show_checks, "select"), (bool(note.pinned_at), "pin"), (bool(note.remind_at), "clock")):
             if show:
                 glyph(name, "accent_text" if name != "clock" else "muted").paint(painter, QRect(status_x, top + 5, 16, 16))
                 status_x -= 19
