@@ -46,31 +46,9 @@ def main() -> int:
         run_env = dict(env)
         if f.name in REAL_PLATFORM_TESTS:
             run_env.pop("QT_QPA_PLATFORM", None)
-        try:
-            r = subprocess.run(
-                command,
-                cwd=str(ROOT),
-                env=run_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=600,
-            )
-            rc = r.returncode
-            out = (r.stderr if rc != 0 else "") or r.stdout or ""
-        except subprocess.TimeoutExpired:
-            rc, out = 99, "超时"
-        tail = [line.strip() for line in out.strip().splitlines() if line.strip()]
-        last = tail[-1] if tail else "（无输出）"
-        # 只有「非零失败数」才算失败：「0 FAIL」「PASS」都不算
-        failed_mark = re.search(r"[1-9]\d*\s*(FAIL|failed|项失败)", last)
-        ok = rc == 0 and not failed_mark
-        if not ok:
-            # 有些用例依赖真实按键与焦点（如 test_undo 的 QShortcut），连着建几十
-            # 个窗口偶尔会漏一次；重跑一遍仍失败才算真失败，避免噪音掩盖回归。
+        for attempt in range(2):
             try:
-                retry = subprocess.run(
+                result = subprocess.run(
                     command,
                     cwd=str(ROOT),
                     env=run_env,
@@ -81,14 +59,22 @@ def main() -> int:
                     timeout=600,
                 )
             except subprocess.TimeoutExpired:
-                retry = None
-            if retry is not None:
-                r_tail = [line.strip() for line in (retry.stdout or "").strip().splitlines() if line.strip()]
-                r_last = r_tail[-1] if r_tail else "（无输出）"
-                r_fail = re.search(r"[1-9]\d*\s*(FAIL|failed|项失败)", r_last)
-                if retry.returncode == 0 and not r_fail:
-                    ok = True
-                    last = f"{r_last}（首次失败，重跑通过）"
+                last, ok = "超时", False
+                print(f"{f.name} 第 {attempt + 1} 次运行超时")
+                continue
+            lines = (result.stdout.strip() or result.stderr.strip()).splitlines()
+            last = lines[-1].strip() if lines else "（无输出）"
+            failed_mark = re.search(r"[1-9]\d*\s*(FAIL|failed|项失败)", last)
+            ok = result.returncode == 0 and not failed_mark
+            if ok:
+                if attempt:
+                    last += "（首次失败，重跑通过）"
+                break
+            # 记录两次的实际输出，避免重跑成功掩盖磁盘或焦点问题。
+            print(f"{f.name} 第 {attempt + 1} 次失败，退出码 {result.returncode}")
+            for stream in (result.stdout, result.stderr):
+                if stream:
+                    print(stream[-8000:].rstrip())
         print(f"{'OK ' if ok else 'BAD'} {f.name:<26} {last}")
         if not ok:
             bad.append(f.name)

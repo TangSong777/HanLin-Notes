@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """偏好设置对话框：读初值、写入、排序联动。"""
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -80,7 +81,7 @@ dlg2.reject()
 check("取消保留全部设置", st.path.read_bytes() == before and st.get("theme_mode") == "light"
       and st.get("reading_size") == 20 and st.get("animations_enabled") is False)
 
-with patch("timodesk.settings.os.replace", side_effect=PermissionError("测试：文件被占用")):
+with patch("timodesk.file_io.replace_retry", side_effect=PermissionError("测试：文件被占用")):
     dlg2.accept()
     check("保存失败后仍保留草稿并显示提示", dlg2.cmb_theme.currentData() == "dark" and not dlg2.message.isHidden())
     try:
@@ -90,7 +91,21 @@ with patch("timodesk.settings.os.replace", side_effect=PermissionError("测试�
     check("保存和移除失败时保持磁盘及内存原值", st.path.read_bytes() == before and st.get("theme_mode") == "light")
     check("失败后清理本次临时设置文件", not list(ROOT.glob(".settings-*.tmp")))
 
-dlg2.accept()
+replace = os.replace
+attempts = []
+
+
+def busy_once(source, target):
+    attempts.append((source, target))
+    if len(attempts) == 1:
+        raise PermissionError("测试：索引器短暂占用")
+    return replace(source, target)
+
+
+with patch("timodesk.file_io.os.replace", side_effect=busy_once):
+    dlg2.accept()
+check("短暂占用后以原草稿原子提交一次", len(attempts) >= 2 and all(pair == attempts[0] for pair in attempts)
+      and Settings(ROOT).get("theme_mode") == "dark" and not list(ROOT.glob(".settings-*.tmp")))
 check("解除占用后可重试草稿", st.get("theme_mode") == "dark" and st.get("trash_days") == 3)
 check("重试保存新增设置", st.get("reading_size") == 24 and st.get("animations_enabled") is True
       and st.get("wheel_multiplier") == 1.5)

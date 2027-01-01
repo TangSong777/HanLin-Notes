@@ -147,6 +147,24 @@ class Vault:
         self.key = None
         _UNLOCKED.pop(self._id, None)
 
+    def reuse_unlock(self, other: "Vault") -> bool:
+        """仅在待恢复库的校验值匹配时沿用已解锁状态。"""
+        key = other._key()
+        expected = self.manifest().get("verify")
+        if key is None or not isinstance(expected, str) or not hmac.compare_digest(_verify(key), expected):
+            return False
+        self.adopt_unlock(other)
+        return True
+
+    def adopt_unlock(self, staged: "Vault") -> None:
+        """暂存库连同清单整体移入此目录后沿用它的解锁状态。"""
+        key = staged._key()
+        if key is None:
+            self.lock()
+        else:
+            self.key = key
+            _UNLOCKED[self._id] = key
+
     def forget(self) -> None:
         """关掉加密（先把整棵树解回明文，再删清单）。"""
         if self.enabled() and self.unlocked:

@@ -146,6 +146,10 @@
 
 ## 源码入口与维护
 
+寒淋笔记的 `timodesk/ui/hanlin_base.py` 使用 HanLin-Base `7db363bdd4451b872dc11d46c91047c00acd7bf6` 导出的尺寸、文字范围与图形。更新时在 Base 仓执行 `python -B tools/export.py notes ../HanLin-Notes/timodesk/ui`，再加 `--check` 复核。Qt 主题与原生窗口按应用偏好绘制。
+
+复测静默启动、重复唤回、菜单焦点、窄窗与三档 DPI。勾选两张卡片后打开第三张并返回，确认批量操作仍作用于原两张。切换主题、排序及备份恢复前先保存当前草稿。对恢复单独检查缺失正文、失败回退、解锁取消、恢复后撤销和设置重载。
+
 | 项目 | 图标 | 界面和配置 | 安装 |
 | --- | --- | --- | --- |
 | HanLin-IME | `src/HanLin/icons/hanlin.ico`、`src/build-support/gen-hanlin-icon.py` | `src/HanLin/Tools/Theme.cs`、`Windows.cs` | `src/installer/HanLin.iss`、`build-installer.ps1` |

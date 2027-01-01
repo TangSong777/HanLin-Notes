@@ -7,7 +7,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from PyQt5.QtCore import QCoreApplication, QEvent, Qt, QTimer
+from PyQt5.QtCore import QCoreApplication, QEvent, QEventLoop, QFileSystemWatcher, Qt, QTimer
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QApplication,
@@ -125,12 +125,10 @@ def _schedule_delete(paths: list[str]) -> None:
 
 
 class WelcomeDialog(FramelessDialog):
-    """首次启动：导入笔记包，或从空库开始。"""
+    """首次打开时确认创建本地笔记库。"""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, resident=False):
         super().__init__(parent, "欢迎使用寒淋笔记")
-        self.choice = "cancel"
-        self.path: str | None = None
         self.setWindowTitle("欢迎使用寒淋笔记")
         self.setFixedSize(660, 398)
         split = QHBoxLayout(self.body)
@@ -143,28 +141,23 @@ class WelcomeDialog(FramelessDialog):
         split.addLayout(lay, 1)
         lay.addWidget(QLabel("打开笔记库", objectName="WelcomeTitle"))
         desc = QLabel(
-            "笔记全部保存在这台电脑上，随时可离线使用。多台设备之间用云同步搬运，"
-            "程序本身不提供导入导出。",
+            "笔记保存在这台电脑上，可以离线编辑。创建笔记库后，可在设置中开启云同步。",
             objectName="WelcomeDesc",
         )
         desc.setWordWrap(True)
         lay.addWidget(desc)
         lay.addStretch(1)
 
-        btn_new = QPushButton("从空白开始", objectName="WelcomePrimary")
-        btn_new.clicked.connect(self._new_empty)
-        lay.addWidget(btn_new)
-
-        row = QHBoxLayout()
         btn_start = QPushButton("开始使用", objectName="WelcomePrimary")
-        btn_start.clicked.connect(self._new_empty)
-        row.addWidget(btn_start, 1)
-        lay.addLayout(row)
+        btn_start.setDefault(True)
+        btn_start.clicked.connect(self.accept)
+        lay.addWidget(btn_start)
 
         quit_row = QHBoxLayout()
         quit_row.addWidget(QLabel("数据保存在此电脑", objectName="WelcomeSub"))
         quit_row.addStretch(1)
-        b = QPushButton("退出", objectName="Link")
+        b = QPushButton("返回托盘" if resident else "退出", objectName="Link")
+        b.setAutoDefault(False)
         b.setFlat(True)
         b.clicked.connect(self.reject)
         quit_row.addWidget(b)
@@ -172,35 +165,28 @@ class WelcomeDialog(FramelessDialog):
 
         self.add_edge()
 
-    def _new_empty(self):
-        self.choice = "empty"
-        self.accept()
-
 
 def recover_library(lib, notify: bool = True) -> bool:
-    """library.json 读坏了：先试着用最近一份备份覆盖，不行就提示用户。"""
-    from .backup import list_all, restore
-    from .ui.dialogs import error, info
+    """仅在已留档且可以验证备份时自动恢复索引。"""
+    from .backup import list_all, recover_index
+    from .ui.dialogs import info
 
-    items = list_all(lib.root)
-    if items:
-        try:
-            restore(lib, items[0]["path"])
-            lib.load()
-            lib.load_error = None
-            if notify:
-                info(None, "数据文件损坏", f"笔记索引读取失败，已用最近的备份（{items[0]['name']}）恢复。")
-            return True
-        except Exception:  # noqa: BLE001
-            pass
+    if not lib.broken_index:
+        return False
+    try:
+        items = list_all(lib.root)
+        if not items:
+            return False
+        latest = max(items, key=lambda item: item["mtime"])
+        recover_index(lib, latest["path"])
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning("自动恢复索引未完成 (%s)", type(exc).__name__)
+        return False
     if notify:
-        error(
-            None,
-            "数据文件损坏",
-            "笔记索引（library.json）读取失败，坏掉的文件已留档为 library.json.broken-时间戳。\n\n"
-            "可以先退出，从 Data/backup 里挑一份备份，用「数据与设置 → 备份与恢复」恢复。",
-        )
-    return False
+        info(None, "笔记索引已恢复", f"已从 {latest['name']} 恢复索引，保留了本机的笔记正文。")
+    return True
 
 
 def resolve_theme_mode(mode: str) -> str:
@@ -292,12 +278,16 @@ def run():
     try:
         from .sync import local_restore_pending, recover_local_restore
 
-        if local_restore_pending(root):
-            try:
+        from .backup import recover_interrupted
+
+        try:
+            if local_restore_pending(root):
                 recover_local_restore(root)
-            except Exception as exc:  # Leave an interrupted library available for recovery.
+            recover_interrupted(root)
+        except Exception as exc:
+            if not silent:
                 error(None, "笔记恢复尚未完成", str(exc))
-                return 1
+            return 1
         # Keep secondary launches lightweight, and let Python finish a pending
         # Markdown initialization before unloading the packaged interpreter.
         threading.Thread(target=_warm_up_render, name="HanLinMarkdownWarmup").start()
@@ -349,11 +339,10 @@ def _maybe_encrypt_passwords(lib, vault) -> None:
     info(None, "已经加密", f"{changed} 条账号密码改成密文保存了，「查看」时要输入解析密码。")
 
 
-def _unlock_data_vault(root) -> DataVault:
-    """整库加密时先问整库密码；返回的 Vault 已解锁（未启用时原样返回）。"""
-    data_vault = DataVault(root)
-    if not data_vault.enabled():
-        return data_vault
+def _unlock_data_vault(data_vault: DataVault) -> bool:
+    """取消解锁时由调用方决定退出或返回托盘。"""
+    if not data_vault.enabled() or data_vault.unlocked:
+        return True
     for _ in range(3):
         dlg = InputDialog(
             None,
@@ -364,25 +353,111 @@ def _unlock_data_vault(root) -> DataVault:
         )
         dlg.setWindowTitle("寒淋笔记 · 解锁数据")
         if dlg.exec_() != QDialog.Accepted:
-            raise SystemExit(0)
+            return False
         try:
             data_vault.unlock(dlg.value or "")
-            return data_vault
+            return True
         except VaultError:
             error(None, "解不开", "整库密码不对，再试一次。")
-    raise SystemExit(0)
+    return False
 
 
-def _run_primary(app, root, settings, instance, *, silent=False):
-    vault = current_vault()
+def _watch_update_request(root, tray):
+    if not (root / ".hanlin-portable").is_file():
+        return
+    request = root / ".hanlin-exit"
+    watcher = QFileSystemWatcher(tray)
+    parent = QFileSystemWatcher(tray)
+    parent.addPath(str(root.parent))
+    retry = QTimer(tray)
+    retry.setInterval(400)
+    identity = None
+
+    def check():
+        nonlocal identity
+        # Windows 可能继续跟踪被移开的旧目录。父目录事件用于辨认同路径的新库。
+        try:
+            current = root.stat().st_ino
+        except OSError:
+            retry.start()
+            return
+        if identity != current and watcher.directories():
+            watcher.removePaths(watcher.directories())
+        identity = current
+        watching = bool(watcher.directories()) or watcher.addPath(str(root))
+        if not request.is_file():
+            if watching:
+                retry.stop()
+            else:
+                retry.start()
+            return
+        win = tray.window
+        if QApplication.activeModalWidget() is not None or (win is not None and win.autosync.running()):
+            retry.start()
+            return
+        try:
+            request.unlink()
+        except OSError:
+            retry.start()
+            return
+        tray.quit_app()
+
+    watcher.directoryChanged.connect(check)
+    parent.directoryChanged.connect(check)
+    retry.timeout.connect(check)
+    QTimer.singleShot(0, check)
+
+
+def _await_open(lib, tray, instance):
+    """等待用户主动打开，期间继续接收托盘菜单、单实例请求和便携版退出信号。"""
+    loop = QEventLoop()
+    requested = False
+
+    def activate():
+        nonlocal requested
+        dialog = QApplication.activeModalWidget()
+        if dialog is not None:
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        requested = True
+        loop.quit()
+
+    tray.open_requested.connect(activate)
+    tray.quit_requested.connect(loop.quit)
+    tray.show()
+    instance.set_handler(lambda path: tray.show_window())
     try:
-        _unlock_data_vault(root)
-    except SystemExit:
-        return 0
-    lib = Library(root).load()
-    if lib.load_error:
-        recover_library(lib)
-    elif lib.bad_files:
+        while True:
+            if not requested:
+                loop.exec_()
+            if not requested:
+                return False
+            requested = False
+            if _prepare_library(lib, resident=True):
+                return True
+    finally:
+        tray.open_requested.disconnect(activate)
+        tray.quit_requested.disconnect(loop.quit)
+
+
+def _prepare_library(lib, *, resident):
+    if lib.vault.enabled() and not lib.vault.unlocked:
+        if not _unlock_data_vault(lib.vault):
+            return False
+        lib.load()
+    elif resident:
+        # 等待用户唤回期间文件可能已经解锁，或由其他工具修复。
+        lib.load()
+    while lib.load_error and not recover_library(lib):
+        message = ("索引已损坏，原件已留档。请检查 Data/backup 中的备份与现有笔记是否匹配。"
+                   if lib.broken_index else
+                   "暂时无法读取 library.json。请检查笔记库目录、访问权限和文件版本。")
+        if not confirm(None, "无法打开笔记库", message, ok_text="重新读取",
+                       cancel_text="返回托盘" if resident else "退出"):
+            return False
+        lib.load()
+    if lib.bad_files:
         info(
             None,
             "部分笔记读取异常",
@@ -390,10 +465,32 @@ def _run_primary(app, root, settings, instance, *, silent=False):
             "已尽量读出能读的部分。需要的话可以在「数据与设置 → 备份与恢复」里挑一份备份恢复。",
         )
 
-    if not lib.notes and not lib.topics:
-        dlg = WelcomeDialog()
-        if dlg.exec_() != QDialog.Accepted:
+    if not lib.exists():
+        if WelcomeDialog(resident=resident).exec_() != QDialog.Accepted:
+            return False
+        try:
+            lib.save()
+        except OSError as exc:
+            error(None, "无法创建笔记库", str(exc))
+            return False
+    return True
+
+
+def _run_primary(app, root, settings, instance, *, silent=False):
+    vault = current_vault()
+    app.setQuitOnLastWindowClosed(False)
+    tray = TrayIcon(None)
+    _watch_update_request(root, tray)
+    lib = Library(root)
+    locked = lib.vault.enabled() and not lib.vault.unlocked
+    if not locked:
+        lib.load()
+    if locked or lib.load_error or lib.bad_files or not lib.exists():
+        ready = _await_open(lib, tray, instance) if silent else _prepare_library(lib, resident=False)
+        if not ready:
+            tray.detach()
             return 0
+        silent = False
 
     startup = StartupEntry.for_app()
     if startup is not None:
@@ -422,10 +519,9 @@ def _run_primary(app, root, settings, instance, *, silent=False):
         purged = 0
 
     win = MainWindow(lib, startup=startup, silent=silent, settings=settings)
-    tray = TrayIcon(win)
+    tray.attach_window(win)
     win.tray = tray
     tray.show()
-    app.setQuitOnLastWindowClosed(False)
     if not silent:
         win.show()
 
@@ -449,21 +545,6 @@ def _run_primary(app, root, settings, instance, *, silent=False):
         tray.show_window()
 
     instance.set_handler(activate_existing)
-    if (root / ".hanlin-portable").is_file():
-        request = root / ".hanlin-exit"
-
-        def exit_for_update():
-            if app.activeModalWidget() is not None or win.autosync.running():
-                return
-            try:
-                request.unlink()
-            except OSError:
-                return
-            tray.quit_app()
-
-        update_timer = QTimer(app)
-        update_timer.timeout.connect(exit_for_update)
-        update_timer.start(400)
     if purged:
         QTimer.singleShot(1500, lambda: win._toast(f"回收站里 {purged} 条超过 30 天的笔记已清理"))
     result = app.exec_()

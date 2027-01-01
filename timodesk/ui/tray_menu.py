@@ -5,17 +5,18 @@ import ctypes
 import sys
 from ctypes import wintypes
 
-from PyQt5.QtCore import QByteArray, QEasingCurve, QLineF, QPoint, QPropertyAnimation, QRectF, Qt, QTimer
+from PyQt5.QtCore import QEasingCurve, QLineF, QPoint, QPropertyAnimation, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen
-from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QApplication, QMenu
 
+from .hanlin_base import ICONS, METRICS
 from .motion import enabled as motion_enabled
 from .theme import C, is_dark
+from .visuals import glyph_renderer
 
-_OUTER_RADIUS = 8
-_ITEM_RADIUS = 5
-_BORDER_WIDTH = 1
+_OUTER_RADIUS = METRICS["radius.tray"]
+_ITEM_RADIUS = METRICS["radius.trayItem"]
+_BORDER_WIDTH = METRICS["size.stroke"]
 _MOUSE_PRESSES = (0x0201, 0x0204, 0x0207, 0x020B)
 
 if sys.platform == "win32":
@@ -32,15 +33,6 @@ if sys.platform == "win32":
     _user32.CallNextHookEx.restype = ctypes.c_ssize_t
     _user32.WindowFromPhysicalPoint.argtypes = (wintypes.POINT,)
     _user32.WindowFromPhysicalPoint.restype = wintypes.HWND
-
-# Coordinates and strokes match Ui.GlyphGeometry in HanLin-ToDo.
-_PATHS = {
-    "plus": "M 2,7 H 12 M 7,2 V 12",
-    "settings": "M 1,3.5 H 4 M 7,3.5 H 13 M 4,2 H 7 V 5 H 4 Z M 1,10.5 H 7 M 10,10.5 H 13 M 7,9 H 10 V 12 H 7 Z",
-    "eye": "M 1.3,7 C 4.2,2.2 9.8,2.2 12.7,7 C 9.8,11.8 4.2,11.8 1.3,7 Z M 8.5,7 A 1.5,1.5 0 0 1 5.5,7 A 1.5,1.5 0 0 1 8.5,7 Z",
-    "eye-off": "M 1.3,7 C 2,5.8 3,4.8 4.1,4.3 M 6.2,3.5 C 8.8,3.2 11.1,4.5 12.7,7 C 12,8.2 11,9.2 9.9,9.7 M 7.8,10.5 C 5.2,10.8 2.9,9.5 1.3,7 M 2,2 L 12,12",
-    "exit": "M 6,2 H 2.5 V 12 H 6 M 5,7 H 12 M 9.5,4.5 L 12,7 L 9.5,9.5",
-}
 
 
 def _system_setting(code, value, size=0):
@@ -80,13 +72,12 @@ class TrayMenu(QMenu):
             QMenu#HanLinTrayMenu::separator { height: 7px; margin: 0; }
         """)
         self.fade = QPropertyAnimation(self, b"windowOpacity", self)
-        self.fade.setDuration(110)
+        self.fade.setDuration(METRICS["motion.tray"])
         self.fade.setStartValue(0.85)
         self.fade.setEndValue(1.0)
         self.fade.setEasingCurve(QEasingCurve.OutCubic)
         self.pressed = None
         self.high_contrast = False
-        self.icons = {}
         self._mouse_hook = None
         self._popup_hwnd = None
         self._mouse_callback = _MouseHook(self._outside_press) if sys.platform == "win32" else None
@@ -149,17 +140,6 @@ class TrayMenu(QMenu):
         self.update()
         super().mouseReleaseEvent(event)
 
-    def _icon(self, name, color):
-        key = name, color.name()
-        if key not in self.icons:
-            data = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14">'
-                    f'<path d="{_PATHS[name]}" stroke="{key[1]}" stroke-width="1.25" '
-                    'stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>')
-            if len(self.icons) >= 32:
-                self.icons.clear()
-            self.icons[key] = QSvgRenderer(QByteArray(data.encode("ascii")))
-        return self.icons[key]
-
     def paintEvent(self, event):  # noqa: N802
         dark = is_dark()
         surface, edge, ink, muted, alert, hover, press, line = map(QColor, (
@@ -202,7 +182,9 @@ class TrayMenu(QMenu):
             icon_color = alert if name == "exit" else muted
             if selected and self.high_contrast:
                 text_color = icon_color = _system_color(14)
-            if name in _PATHS:
-                self._icon(name, icon_color).render(painter, QRectF(rect.left() + 3, rect.center().y() - 7, 14, 14))
+            if name in ICONS:
+                size = METRICS["size.icon"]
+                target = QRectF(rect.left() + 3, rect.center().y() - size / 2, size, size)
+                glyph_renderer(name, icon_color.name()).render(painter, target)
             painter.setPen(text_color)
             painter.drawText(rect.adjusted(33, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft, action.text())

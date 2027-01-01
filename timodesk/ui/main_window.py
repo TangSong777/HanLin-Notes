@@ -64,6 +64,7 @@ from .dialogs import (
     info,
 )
 from .editor import NoteEditor
+from .hanlin_base import METRICS
 from .thumbnails import file_revision
 from .theme import C, NOTE_COLORS, apply_theme, color_icon, resolve as resolve_theme
 from .title_bar import (
@@ -77,6 +78,7 @@ from .title_bar import (
     HTTOPRIGHT,
     RESIZE_BORDER,
     RESIZE_CORNER,
+    WINDOW_BORDER,
     WINDOW_RADIUS,
     WM_NCHITTEST,
     TitleBar,
@@ -90,7 +92,6 @@ from .visuals import Notice, WorkspaceStack, glyph
 WM_NCCALCSIZE = 0x0083
 GWL_STYLE = -16
 WS_THICKFRAME = 0x00040000
-WINDOW_BORDER = 2
 SWP_RECALCULATE_FRAME = 0x0037  # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
 
 
@@ -106,8 +107,8 @@ class MainWindow(QMainWindow):
         self._pending_save = None
         self._search_buf = ""
         self.setWindowTitle("寒淋笔记")
-        self.resize(1280, 830)
-        self.setMinimumSize(820, 460)
+        self.resize(METRICS["size.workW"], METRICS["size.workH"])
+        self.setMinimumSize(METRICS["size.workMinW"], METRICS["size.workMinH"])
         self.tray = None
         self.setAcceptDrops(True)
         self.settings = settings if settings is not None else Settings(self.lib.root)
@@ -182,9 +183,9 @@ class MainWindow(QMainWindow):
         self.search = QLineEdit(objectName="Search")
         self.search.setAccessibleName("全库搜索")
         self.search.setPlaceholderText("搜索笔记    Ctrl+F")
-        self.search.setFixedHeight(36)
-        self.search.setMinimumWidth(240)
-        self.search.setMaximumWidth(488)
+        self.search.setFixedHeight(METRICS["size.buttonH"])
+        self.search.setMinimumWidth(METRICS["size.searchMin"])
+        self.search.setMaximumWidth(METRICS["size.searchMax"])
         self._search_action = self.search.addAction(glyph("search"), QLineEdit.LeadingPosition)
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._on_search_changed)
@@ -194,12 +195,12 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
 
         self.btn_new_note = QPushButton("新建笔记", objectName="NewNoteBtn")
-        self.btn_new_note.setFixedHeight(36)
+        self.btn_new_note.setFixedHeight(METRICS["size.buttonH"])
         self.btn_new_note.setToolTip("新建便签（Ctrl+N）")
         self.btn_new_note.clicked.connect(lambda: self.new_note("note"))
         row.addWidget(self.btn_new_note)
         self.btn_new_type = QToolButton(objectName="NewTypeBtn")
-        self.btn_new_type.setFixedSize(32, 36)
+        self.btn_new_type.setFixedSize(32, METRICS["size.buttonH"])
         self.btn_new_type.setToolTip("选择笔记类型")
         self.btn_new_type.setAccessibleName("选择笔记类型")
         self.btn_new_type.setPopupMode(QToolButton.InstantPopup)
@@ -213,7 +214,7 @@ class MainWindow(QMainWindow):
 
     def _build_navigation(self):
         rail = QFrame(objectName="NavigationRail")
-        rail.setFixedWidth(214)
+        rail.setFixedWidth(METRICS["size.rail"])
         rail.setAttribute(Qt.WA_StyledBackground, True)
         column = QVBoxLayout(rail)
         column.setContentsMargins(14, 24, 14, 14)
@@ -221,6 +222,7 @@ class MainWindow(QMainWindow):
         label = QLabel("资料库", objectName="RailLabel")
         column.addWidget(label)
         self.nav = QListWidget(objectName="NavList")
+        self.nav.setAccessibleName("资料库导航")
         self.nav.setFrameShape(QListWidget.NoFrame)
         self.nav.setMouseTracking(True)
         self.nav.setFixedHeight(46)
@@ -245,7 +247,7 @@ class MainWindow(QMainWindow):
         self.btn_topic_sort.clicked.connect(lambda: self._show_topic_sort(self.btn_topic_sort))
         topics_header.addWidget(self.btn_topic_sort)
         self.btn_finish_topic_sort = QToolButton(objectName="RailIcon", text="完成")
-        self.btn_finish_topic_sort.setToolTip("结束主题自定义排序")
+        self.btn_finish_topic_sort.setToolTip("拖动或用 Alt+↑、Alt+↓ 移动主题，按 Esc 完成排序")
         self.btn_finish_topic_sort.clicked.connect(lambda: self._set_manual_topic_sort(False))
         self.btn_finish_topic_sort.hide()
         topics_header.addWidget(self.btn_finish_topic_sort)
@@ -257,6 +259,8 @@ class MainWindow(QMainWindow):
         column.addLayout(topics_header)
 
         self.topic_list = TopicList(objectName="TopicList")
+        self.topic_list.setAccessibleName("笔记主题")
+        self.topic_list.setAccessibleDescription("按 Shift+F10 打开主题菜单")
         self.topic_list.setVerticalScrollBar(AutoFadeScrollBar(Qt.Vertical, self.topic_list))
         self.topic_list.setItemDelegate(TopicDelegate(self.lib, self.topic_list))
         self.topic_list.setFrameShape(QListWidget.NoFrame)
@@ -481,25 +485,32 @@ class MainWindow(QMainWindow):
     def _build_data_menu(self):
         menu = QMenu(self)
         self._undo_menu = menu
-        self.act_undo = menu.addAction("撤销\tCtrl+Z")
-        self.act_undo.triggered.connect(self.undo)
-        self.act_redo = menu.addAction("重做\tCtrl+Shift+Z")
-        self.act_redo.triggered.connect(self.redo)
+        self._data_icons = {}
+
+        def command(parent, name, title, callback):
+            action = parent.addAction(title, callback)
+            self._data_icons[action] = name
+            return action
+
+        self.act_undo = command(menu, "undo", "撤销\tCtrl+Z", self.undo)
+        self.act_redo = command(menu, "redo", "重做\tCtrl+Shift+Z", self.redo)
         menu.aboutToShow.connect(self._sync_undo_actions)
         menu.addSeparator()
-        menu.addAction("打开数据文件夹", self.open_data_dir)
-        menu.addAction("备份与恢复…", self.backup_dialog)
-        menu.addAction("账号密码保护…", self.vault_settings)
-        menu.addAction("重置解析密码（忘记口令时用）…", self.reset_vault)
-        menu.addAction("整库加密…", self.data_vault_settings)
+        command(menu, "folder", "打开数据文件夹", self.open_data_dir)
+        command(menu, "restore", "备份与恢复…", self.backup_dialog)
+        command(menu, "lock", "账号密码保护…", self.vault_settings)
+        command(menu, "unlock", "重置解析密码（忘记口令时用）…", self.reset_vault)
+        command(menu, "lock", "整库加密…", self.data_vault_settings)
         menu.addSeparator()
         maintenance = menu.addMenu("整理数据")
-        maintenance.addAction("已删除的主题…", self.trash_topics_dialog)
-        maintenance.addAction("清空回收站…", self.empty_trash)
-        maintenance.addAction("清理未使用的图片…", self.clean_attachments)
-        maintenance.addAction("检查数据完整性…", self.audit_data)
-        maintenance.addAction("查找重复笔记…", self.dedupe_dialog)
+        self._data_icons[maintenance.menuAction()] = "layout"
+        command(maintenance, "folder", "已删除的主题…", self.trash_topics_dialog)
+        command(maintenance, "trash", "清空回收站…", self.empty_trash)
+        command(maintenance, "image", "清理未使用的图片…", self.clean_attachments)
+        command(maintenance, "done", "检查数据完整性…", self.audit_data)
+        command(maintenance, "search", "查找重复笔记…", self.dedupe_dialog)
         appearance = menu.addMenu("外观")
+        self._data_icons[appearance.menuAction()] = "palette"
         self._theme_group = QActionGroup(self)
         self._theme_group.setExclusive(True)
         current = self.settings.get("theme_mode", "light")
@@ -510,9 +521,9 @@ class MainWindow(QMainWindow):
             action.setData(key)
             action.triggered.connect(lambda _=False, k=key: self.set_theme(k))
             self._theme_group.addAction(action)
-        menu.addAction("设置…", self.open_settings)
+        command(menu, "settings", "设置…", self.open_settings)
         menu.addSeparator()
-        menu.addAction("关于寒淋笔记", lambda: self.open_settings(3))
+        command(menu, "info", "关于寒淋笔记", lambda: self.open_settings(3))
         return menu
 
     def _sync_undo_actions(self):
@@ -563,8 +574,11 @@ class MainWindow(QMainWindow):
         self.btn_sort.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.btn_sort.setPopupMode(QToolButton.InstantPopup)
         self.sort_menu = QMenu(self)
+        sort_group = QActionGroup(self.sort_menu)
+        sort_group.setExclusive(True)
         for key, caption in (("updated", "最近更新"), ("created", "最近创建"), ("title", "标题")):
             action = self.sort_menu.addAction(caption)
+            sort_group.addAction(action)
             action.setCheckable(True)
             action.setData(key)
             action.triggered.connect(lambda _=False, k=key: self.set_sort(k))
@@ -573,6 +587,8 @@ class MainWindow(QMainWindow):
         panel.addWidget(header)
 
         self.note_list = NoteList(objectName="NoteGrid")
+        self.note_list.setAccessibleName("笔记卡片")
+        self.note_list.setAccessibleDescription("按 Shift+F10 打开笔记菜单")
         self.note_list.setVerticalScrollBar(AutoFadeScrollBar(Qt.Vertical, self.note_list))
         self.note_list.setItemDelegate(NoteCardDelegate(self.lib, self.note_list))
         self.note_list.setFrameShape(QListWidget.NoFrame)
@@ -582,7 +598,7 @@ class MainWindow(QMainWindow):
         self.note_list.setMovement(QListView.Static)
         self.note_list.setResizeMode(QListView.Adjust)
         self.note_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
-        self._note_wheel = SmoothWheel(self.note_list, wheel_scale=0.65, wheel_duration=160)
+        self._note_wheel = SmoothWheel(self.note_list, wheel_scale=0.65, wheel_duration=METRICS["motion.move"])
         self._pending_reveal = None
         self.note_list.verticalScrollBar().rangeChanged.connect(self._reveal_pending_card, Qt.QueuedConnection)
         self.note_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -666,6 +682,8 @@ class MainWindow(QMainWindow):
         self.selection_button.setIcon(glyph("select"))
         self.back_button.setIcon(glyph("back"))
         self.btn_data.setIcon(glyph("settings"))
+        for action, name in self._data_icons.items():
+            action.setIcon(glyph(name))
         for action in self.type_menu.actions():
             action.setIcon(glyph(action.data()))
         for row in range(self.nav.count()):
@@ -710,8 +728,16 @@ class MainWindow(QMainWindow):
                 return False
             self.workspace.open_page(self.library_page, -1)
         if focus:
-            self.note_list.setFocus()
+            self._focus_library()
         return True
+
+    def _focus_library(self):
+        if self.note_list.count():
+            self.note_list.setFocus()
+            return
+        # 空库聚焦未选中的导航列表时，Qt 会自动选择首行并切回“全部笔记”。
+        entrances = {"topic": self.topic_list, "archived": self.btn_archived, "trash": self.btn_trash}
+        entrances.get(self.view[0], self.nav).setFocus()
 
     def eventFilter(self, watched, event):  # noqa: N802
         if watched is self.search:
@@ -754,7 +780,7 @@ class MainWindow(QMainWindow):
         self._smooth_scroll_to(row, ms=0)
 
     def _set_grid_row(self, row):
-        if self.selection_button.isChecked():
+        if self.selection_button.isChecked() or len(self.note_list.selectedItems()) > 1:
             self.note_list.setCurrentRow(row, QItemSelectionModel.NoUpdate)
         else:
             self.note_list.setCurrentRow(row)
@@ -861,6 +887,19 @@ class MainWindow(QMainWindow):
         for key in keys:
             if key == "sort_mode":
                 out[key] = self.sort_mode
+            elif key == "selection":
+                selected = self.note_list.selectedItems()
+                selecting = self.selection_button.isChecked()
+                if not selecting and len(selected) < 2:
+                    continue
+                item = self.note_list.currentItem()
+                out[key] = {
+                    "view": self.view,
+                    "query": self._search_buf,
+                    "selecting": selecting,
+                    "current": item.data(Qt.UserRole) if item else None,
+                    "checked": {i.data(Qt.UserRole) for i in selected},
+                }
         return out
 
     def _after_undo_change(self, state: dict, restored: Snapshot):
@@ -868,6 +907,7 @@ class MainWindow(QMainWindow):
         self._pending_save = None
         if "sort_mode" in state and state["sort_mode"] != self.sort_mode:
             self._apply_sort(state["sort_mode"])
+            return
         self.refresh_topics()
         if self.view[0] == "topic" and not self._topic_visible(self.lib.topics.get(self.view[1])):
             self.select_nav("all")
@@ -876,7 +916,16 @@ class MainWindow(QMainWindow):
         if current is not None and current.id not in self.lib.notes:
             self.editor.set_note(None)
             self._show_library()
-        self._reload_notes(select_id=current.id if current else None, animate=False, preserve_scroll=True)
+        # 移出视图后 Qt 会清除选择。仅在原列表仍为空选区时恢复，保留用户后续的选择。
+        selection = state.get("selection")
+        restore_checks = None
+        if (selection and current is None and self.selection_button.isChecked() == selection["selecting"]
+                and self.view == selection["view"] and self._search_buf == selection["query"]
+                and not self.note_list.selectedItems()):
+            current = self.lib.notes.get(selection["current"])
+            restore_checks = selection["checked"]
+        self._reload_notes(select_id=current.id if current else None, preserve_scroll=True,
+                           restore_checks=restore_checks)
         if current is not None and self.editor.note is current:
             fields = restored.notes.get(current.id, {})
             editor_fields = {"title", "type", "url", "description", "images", "date", "account", "password", "remark"}
@@ -893,11 +942,19 @@ class MainWindow(QMainWindow):
     def _run_undo(self, action, apply):
         if not self.save_now():
             return None
+        previous_sort = self.sort_mode
         try:
             label = apply()
         except (OSError, VaultError, UnicodeError):
             self._toast(f"{action}失败，请检查笔记目录和文件状态后重试", 6000)
             return None
+        # 此时撤销栈已前进。偏好写入失败时，当前窗口仍应显示对应的排序结果。
+        if self.sort_mode != previous_sort:
+            try:
+                self.settings.set("sort_mode", self.sort_mode)
+            except OSError:
+                self._toast(f"已{action}排序，排序偏好未能保存", 6000)
+                return label
         self._toast(f"已{action}：{label}" if label else f"没有可以{action}的操作")
         return label
 
@@ -942,8 +999,20 @@ class MainWindow(QMainWindow):
     def _topic_visible(self, topic) -> bool:
         return topic is not None and topic.state != "trash" and self.topic_filter in ("all", topic.state)
 
+    def _select_topic_row(self, topic_id):
+        row = -1
+        if topic_id:
+            for index in range(self.topic_list.count()):
+                if self.topic_list.item(index).data(Qt.UserRole).id == topic_id:
+                    row = index
+                    break
+        with QSignalBlocker(self.topic_list):
+            self.topic_list.setCurrentRow(row)
+
     def refresh_topics(self):
-        current = self.view[1] if self.view[0] == "topic" else None
+        current = self.view[1]
+        if self.topic_list.reordering and self.topic_list.currentItem():
+            current = self.topic_list.currentItem().data(Qt.UserRole).id
         self.topic_list.cancel_reorder()
         self.topic_list.blockSignals(True)
         self.topic_list.clear()
@@ -960,12 +1029,9 @@ class MainWindow(QMainWindow):
             it.setData(Qt.UserRole, t)
             status = " · 已归档" if t.state == "archived" else ""
             it.setToolTip(f"{t.name} · {counts.get(t.id, 0)} 条{status}")
+            it.setData(Qt.AccessibleDescriptionRole, f"{counts.get(t.id, 0)} 条笔记{status}")
             self.topic_list.addItem(it)
-        if current:
-            for i in range(self.topic_list.count()):
-                if getattr(self.topic_list.item(i).data(Qt.UserRole), "id", None) == current:
-                    self.topic_list.setCurrentRow(i)
-                    break
+        self._select_topic_row(current)
         self.topic_list.blockSignals(False)
         active = sum(1 for n in self.lib.notes.values() if n.state == "active")
         total = len(self.lib.notes)
@@ -1019,7 +1085,7 @@ class MainWindow(QMainWindow):
             if self.workspace.currentWidget() is self.document_page:
                 self.editor.focus_document()
             else:
-                (self.note_list if self.note_list.count() else self.nav).setFocus()
+                self._focus_library()
 
     def _on_nav_changed(self, row: int):
         if row < 0:
@@ -1039,7 +1105,8 @@ class MainWindow(QMainWindow):
         self._reload_notes(animate=True)
 
     def _on_topic_changed(self, row: int):
-        if row < 0:
+        # 排序期间当前行仅指示移动目标。Qt 聚焦列表时也会自动选中第一行。
+        if row < 0 or self.topic_list.reordering:
             return
         it = self.topic_list.item(row)
         if not it:
@@ -1047,14 +1114,15 @@ class MainWindow(QMainWindow):
         if not self._show_library():
             self.refresh_topics()
             return
-        topic = it.data(Qt.UserRole)
-        self._clear_search()
-        self.nav.blockSignals(True)
-        self.nav.setCurrentRow(-1)
-        self.nav.blockSignals(False)
-        self.view = ("topic", topic.id)
-        self._sync_corner()
+        self._activate_topic(it.data(Qt.UserRole).id)
         self._reload_notes(animate=True)
+
+    def _activate_topic(self, topic_id):
+        self._clear_search()
+        with QSignalBlocker(self.nav):
+            self.nav.setCurrentRow(-1)
+        self.view = ("topic", topic_id)
+        self._sync_corner()
 
     def _topic_menu(self, pos):
         it = self.topic_list.itemAt(pos)
@@ -1063,12 +1131,12 @@ class MainWindow(QMainWindow):
             return
         topic = it.data(Qt.UserRole)
         menu = QMenu(self)
-        a_new = menu.addAction("在此主题新建笔记")
+        a_new = menu.addAction(glyph("plus"), "在此主题新建笔记")
         menu.addSeparator()
-        a_rename = menu.addAction("重命名主题…")
-        a_archive = menu.addAction("取消归档主题" if topic.state == "archived" else "归档主题")
-        a_delete = menu.addAction("删除主题")
-        act = menu.exec_(self.topic_list.mapToGlobal(pos))
+        a_rename = menu.addAction(glyph("pencil"), "重命名主题…")
+        a_archive = menu.addAction(glyph("archive"), "取消归档主题" if topic.state == "archived" else "归档主题")
+        a_delete = menu.addAction(glyph("trash"), "删除主题")
+        act = self.topic_list.exec_context_menu(menu, self.topic_list.viewport().mapToGlobal(pos))
         menu.deleteLater()
         if self.lib.topics.get(topic.id) is not topic:
             return
@@ -1085,11 +1153,8 @@ class MainWindow(QMainWindow):
                 if self._topic_name_taken(name, exclude_id=topic.id):
                     info(self, "已有同名主题", f"已经有一个叫「{name}」的主题了，换个名字吧。")
                     return
-                with self.undoable(f"重命名主题「{topic.name}」", topic_ids=[topic.id]):
-                    self.lib.rename_topic(topic.id, name)
-                self.refresh_topics()
-                if self.view == ("topic", topic.id):
-                    self._reload_notes()
+                if self._change_topic("重命名主题", topic, self.lib.rename_topic, name):
+                    self._reload_notes(preserve_scroll=True)
         elif act is a_delete:
             if not self.save_now():
                 return
@@ -1102,24 +1167,36 @@ class MainWindow(QMainWindow):
                     danger=True,
                 ):
                     return
-            children = [n.id for n in self.lib.notes.values() if n.topic_id == topic.id]
-            with self.undoable(f"删除主题「{topic.name}」", note_ids=children, topic_ids=[topic.id]):
-                self.lib.delete_topic(topic.id)
-            self.refresh_topics()
-            self.select_nav("all")
+            if self._change_topic("删除主题", topic, self.lib.delete_topic, include_notes=True):
+                self.select_nav("all")
+
+    def _change_topic(self, label, topic, operation, *args, include_notes=False) -> bool:
+        children = [n.id for n in self.lib.notes.values() if n.topic_id == topic.id] if include_notes else ()
+        try:
+            with self.undoable(f"{label}「{topic.name}」", note_ids=children, topic_ids=[topic.id]):
+                operation(topic.id, *args)
+        except (OSError, VaultError):
+            self._toast(f"{label}未能保存，请检查数据目录后重试", 6000)
+            return False
+        self.refresh_topics()
+        return True
 
     def _topic_sort_menu(self, pos):
-        self._topic_sort_at(self.topic_list.mapToGlobal(pos))
+        self._topic_sort_at(self.topic_list.viewport().mapToGlobal(pos))
 
     def _show_topic_sort(self, button):
         self._topic_sort_at(button.mapToGlobal(QPoint(0, button.height())))
 
     def _topic_sort_at(self, pos):
         menu = QMenu(self)
-        a_name = menu.addAction("主题按名称排序")
-        a_count = menu.addAction("主题按笔记数排序")
-        a_time = menu.addAction("主题按最近更新排序")
+        a_name = menu.addAction(glyph("type"), "主题按名称排序")
+        a_count = menu.addAction(glyph("numbered"), "主题按笔记数排序")
+        a_time = menu.addAction(glyph("clock"), "主题按最近更新排序")
+        can_sort = sum(topic.state != "trash" for topic in self.lib.topics.values()) > 1
+        for action in (a_name, a_count, a_time):
+            action.setEnabled(can_sort)
         a_custom = menu.addAction("自定义排序")
+        a_custom.setEnabled(self.topic_list.reordering or self.topic_list.count() > 1)
         a_custom.setCheckable(True)
         a_custom.setChecked(self.topic_list.reordering)
         menu.addSeparator()
@@ -1134,7 +1211,7 @@ class MainWindow(QMainWindow):
             action.setChecked(self.topic_filter == mode)
             action.setData(mode)
             group.addAction(action)
-        act = menu.exec_(pos)
+        act = self.topic_list.exec_context_menu(menu, pos)
         menu.deleteLater()
         if act is a_name:
             self.sort_topics("name")
@@ -1152,7 +1229,12 @@ class MainWindow(QMainWindow):
             return
         if not self.save_now():
             return
-        self.settings.set("topic_filter", mode)
+        try:
+            self.settings.set("topic_filter", mode)
+        except OSError:
+            self._toast("主题筛选未能保存，请检查设置目录后重试", 6000)
+            return
+        self._set_manual_topic_sort(False)
         self.topic_filter = mode
         self.refresh_topics()
         if self.view[0] == "topic" and not self._topic_visible(self.lib.topics.get(self.view[1])):
@@ -1186,17 +1268,34 @@ class MainWindow(QMainWindow):
         else:
             topics.sort(key=lambda t: (t.updated_at or t.created_at or ""), reverse=True)
             label = "最近更新"
-        with self.undoable(f"主题按{label}排序", topic_ids=[t.id for t in topics]):
-            self.lib.reorder_topics([t.id for t in topics])
-            self.lib.save()
+        if self._save_topic_order([t.id for t in topics], f"主题按{label}排序"):
+            self._toast(f"主题已按{label}排序")
+
+    def _save_topic_order(self, ids, label: str) -> bool:
+        try:
+            with self.undoable(label, topic_ids=ids):
+                self.lib.reorder_topics(ids)
+        except (OSError, VaultError):
+            self._toast("主题排序未能保存，请检查数据目录后重试", 6000)
+            return False
         self.refresh_topics()
-        self._toast(f"主题已按{label}排序")
+        return True
 
     def _set_manual_topic_sort(self, enabled: bool):
+        if enabled == self.topic_list.reordering:
+            return
         self.topic_list.set_reordering(enabled)
         self.btn_finish_topic_sort.setVisible(enabled)
         if enabled:
+            if self.topic_list.currentRow() < 0 and self.topic_list.count():
+                self.topic_list.setCurrentRow(0)
             self.topic_list.setFocus()
+        else:
+            self._select_topic_row(self.view[1])
+            if self.workspace.currentWidget() is self.document_page:
+                self.editor.focus_document()
+            elif self.view[0] != "topic":
+                self._focus_library()
 
     def _move_visible_topic(self, source: int, target: int):
         topics = sorted(
@@ -1213,11 +1312,9 @@ class MainWindow(QMainWindow):
         ids = [next(ordered).id if self._topic_visible(t) else t.id for t in topics]
         bar = self.topic_list.verticalScrollBar()
         scroll = bar.value()
-        with self.undoable("自定义主题排序", topic_ids=ids):
-            self.lib.reorder_topics(ids)
-        self.refresh_topics()
-        self.topic_list.doItemsLayout()
-        bar.setValue(scroll)
+        if self._save_topic_order(ids, "自定义主题排序"):
+            self.topic_list.doItemsLayout()
+            bar.setValue(scroll)
 
     def _topic_name_taken(self, name: str, exclude_id: str | None = None) -> bool:
         """是否已有同名主题（回收站里的不算，重命名自己也不算）。"""
@@ -1244,6 +1341,7 @@ class MainWindow(QMainWindow):
         except (OSError, VaultError):
             self._toast("新建主题未能保存，请检查数据目录后重试", 6000)
             return
+        self._set_manual_topic_sort(False)
         if self.topic_filter == "archived":
             self._set_topic_filter("active")
         self.refresh_topics()
@@ -1266,7 +1364,8 @@ class MainWindow(QMainWindow):
         return self.lib.topic_notes(tid, state=state, order=order)
 
     def _reload_notes(self, select_id: str | None = None, animate: bool = False, *,
-                      preserve_scroll: bool = False, result_row: int | None = None):
+                      preserve_scroll: bool = False, result_row: int | None = None,
+                      restore_checks: set[str] | None = None):
         kind, tid = self.view
         scroll = self.note_list.verticalScrollBar().value()
         title = "全部笔记"
@@ -1314,6 +1413,8 @@ class MainWindow(QMainWindow):
         selected = self.note_list.selectedItems() if preserve_scroll else []
         keep_selection = len(selected) > 1 or self.selection_button.isChecked()
         checked = {item.data(Qt.UserRole) for item in selected} if keep_selection else set()
+        if restore_checks is not None:
+            checked = restore_checks
         self.note_list.blockSignals(True)
         self.note_list.setUpdatesEnabled(False)
         try:
@@ -1478,12 +1579,12 @@ class MainWindow(QMainWindow):
         self.editor.set_note(note, focus=False, defer_preview=self.workspace.currentWidget() is self.library_page)
 
     def _note_menu(self, pos):
-        items = self.note_list.selectedItems()
-        if len(items) > 1:
-            self._bulk_menu(pos, items)
-            return
         it = self.note_list.itemAt(pos)
         if not it:
+            return
+        items = self.note_list.selectedItems()
+        if it.isSelected() and len(items) > 1:
+            self._bulk_menu(pos, items)
             return
         nid = it.data(Qt.UserRole)
         note = self.lib.notes.get(nid)
@@ -1518,46 +1619,57 @@ class MainWindow(QMainWindow):
         self._refresh_item(note_id)
         self._toast("已恢复到这版内容（Ctrl+Z 可撤回）")
 
+    def _move_menu(self, menu, notes, label):
+        targets = menu.addMenu(glyph("move"), label)
+        if notes[0].state == "trash":
+            targets.menuAction().setVisible(False)
+            return targets
+        sources = {note.topic_id for note in notes}
+        for topic in self._move_targets():
+            if len(sources) == 1 and topic.id in sources:
+                continue
+            caption = self._move_label(topic).replace("&", "&&")
+            icon = "archive" if topic.state == "archived" else "folder"
+            targets.addAction(glyph(icon), caption).setData(topic.id)
+        targets.menuAction().setEnabled(not targets.isEmpty())
+        return targets
+
     def _show_note_actions(self, note, pos):
         if not self.save_now():
             return
         nid = note.id
         menu = QMenu(self)
         on_grid = self.workspace.currentWidget() is self.library_page
-        a_open = menu.addAction("打开笔记") if on_grid else None
+        a_open = menu.addAction(glyph("open"), "打开笔记") if on_grid else None
         if on_grid:
             menu.addSeparator()
         pinned, archived = bool(note.pinned_at), note.state == "archived"
-        a_pin = menu.addAction("取消置顶" if pinned else "置顶")
+        a_pin = menu.addAction(glyph("pin"), "取消置顶" if pinned else "置顶")
         color_menu = self._color_menu(menu, [note])
         menu.addSeparator()
-        a_arch = menu.addAction("取消归档" if archived else "归档")
+        a_arch = menu.addAction(glyph("archive"), "取消归档" if archived else "归档")
         topic = self.lib.topics.get(note.topic_id)
         if topic and topic.state == "archived":
             a_arch.setText("随主题归档")
             a_arch.setEnabled(False)
-        move_menu = menu.addMenu("移动到主题")
+        move_menu = self._move_menu(menu, [note], "移动到主题")
         if note.state == "trash":
-            for action in (a_pin, a_arch, color_menu.menuAction(), move_menu.menuAction()):
+            for action in (a_pin, a_arch, color_menu.menuAction()):
                 action.setVisible(False)
-        else:
-            for t in (t for t in self._move_targets() if t.id != note.topic_id):
-                act = move_menu.addAction(self._move_label(t))
-                act.setData(t.id)
-        a_history = menu.addAction("历史版本…")
-        a_dup = menu.addAction("复制笔记")
+        a_history = menu.addAction(glyph("clock"), "历史版本…")
+        a_dup = menu.addAction(glyph("copy"), "复制笔记")
         a_dup.setEnabled(nid not in self.lib.unreadable and topic is not None and topic.state != "trash")
-        a_copy_md = menu.addAction("复制为 Markdown")
-        a_export_md = menu.addAction("导出为 Markdown…")
-        a_export_pdf = menu.addAction("导出为 PDF…")
+        a_copy_md = menu.addAction(glyph("markdown"), "复制为 Markdown")
+        a_export_md = menu.addAction(glyph("export"), "导出为 Markdown…")
+        a_export_pdf = menu.addAction(glyph("file"), "导出为 PDF…")
         menu.addSeparator()
         a_del = a_restore = a_purge = None
         if note.state == "trash":
-            a_restore = menu.addAction("从回收站恢复")
-            a_purge = menu.addAction("彻底删除")
+            a_restore = menu.addAction(glyph("restore"), "从回收站恢复")
+            a_purge = menu.addAction(glyph("trash"), "彻底删除")
         else:
-            a_del = menu.addAction("删除到回收站")
-        act = menu.exec_(pos)
+            a_del = menu.addAction(glyph("trash"), "删除到回收站")
+        act = self.note_list.exec_context_menu(menu, pos)
         menu.deleteLater()
         if act is None or self.lib.notes.get(nid) is not note or not act.isEnabled():
             return
@@ -1565,7 +1677,7 @@ class MainWindow(QMainWindow):
             for row in range(self.note_list.count()):
                 item = self.note_list.item(row)
                 if item.data(Qt.UserRole) == nid:
-                    self.note_list.setCurrentRow(row)
+                    self._set_grid_row(row)
                     self._open_grid_note(item)
                     break
             return
@@ -1629,7 +1741,7 @@ class MainWindow(QMainWindow):
         self._toast("已复制笔记")
 
     def _color_menu(self, menu, notes):
-        colors = menu.addMenu("颜色标记")
+        colors = menu.addMenu(glyph("palette"), "颜色标记")
         selected = {note.color for note in notes}
         for name, col in NOTE_COLORS:
             action = colors.addAction(color_icon(col), name)
@@ -1651,32 +1763,26 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         color_menu = None
         if self.view[0] == "trash":
-            a_restore = menu.addAction(f"恢复 {n} 条")
-            a_purge = menu.addAction(f"彻底删除 {n} 条")
+            a_restore = menu.addAction(glyph("restore"), f"恢复 {n} 条")
+            a_purge = menu.addAction(glyph("trash"), f"彻底删除 {n} 条")
             a_pin = a_arch = None
         else:
             a_purge = None
             pinned = all(note.pinned_at for note in notes)
-            a_pin = menu.addAction(f"取消置顶 {n} 条" if pinned else f"置顶 {n} 条")
+            a_pin = menu.addAction(glyph("pin"), f"取消置顶 {n} 条" if pinned else f"置顶 {n} 条")
             color_menu = self._color_menu(menu, notes)
             arch = all(note.state == "archived" for note in notes)
-            a_arch = menu.addAction(f"取消归档 {n} 条" if arch else f"归档 {n} 条")
+            a_arch = menu.addAction(glyph("archive"), f"取消归档 {n} 条" if arch else f"归档 {n} 条")
             if arch and any(
                 (topic := self.lib.topics.get(self.lib.notes[i].topic_id)) and topic.state == "archived" for i in ids
             ):
                 a_arch.setText("选择中包含随主题归档的笔记")
                 a_arch.setEnabled(False)
             a_restore = None
-        move_menu = menu.addMenu(f"移动到主题（{n} 条）")
-        if self.view[0] == "trash":
-            move_menu.menuAction().setVisible(False)
-        else:
-            for t in self._move_targets():
-                act = move_menu.addAction(self._move_label(t))
-                act.setData(t.id)
+        move_menu = self._move_menu(menu, notes, f"移动到主题（{n} 条）")
         menu.addSeparator()
-        a_del = menu.addAction(f"删除 {n} 条") if self.view[0] != "trash" else None
-        act = menu.exec_(pos)
+        a_del = menu.addAction(glyph("trash"), f"删除 {n} 条") if self.view[0] != "trash" else None
+        act = self.note_list.exec_context_menu(menu, pos)
         menu.deleteLater()
         if act is None or not act.isEnabled() or any(self.lib.notes.get(note.id) is not note for note in notes):
             return
@@ -1717,7 +1823,8 @@ class MainWindow(QMainWindow):
         }
         label = labels[kind] if len(ids) == 1 else f"{labels[kind]} {len(ids)} 条笔记"
         try:
-            with self.undoable(label, note_ids=ids):
+            state_keys = ("selection",) if kind == "move" else ()
+            with self.undoable(label, note_ids=ids, state_keys=state_keys):
                 changed = self.lib.apply_note_action(ids, kind, payload)
         except (OSError, VaultError):
             self._toast("操作未能保存，请检查数据目录后重试", 6000)
@@ -1750,7 +1857,7 @@ class MainWindow(QMainWindow):
             # 全部/归档视图里新建：优先落到上次用过的主题，别每次都塞给第一个
             last = self.settings.get("last_topic_id", "")
             t = self.lib.topics.get(last)
-            if not t or t.state == "trash":
+            if not t or t.state != "active":
                 t = topics[0]
             topic_id = t.id
         try:
@@ -1760,17 +1867,16 @@ class MainWindow(QMainWindow):
         except (OSError, VaultError):
             self._toast("新建笔记未能保存，请检查数据目录后重试", 6000)
             return
-        self._clear_search()
-        self.settings.set("last_topic_id", topic_id)
+        self._set_manual_topic_sort(False)
+        topic = self.lib.topics[topic_id]
+        if not self._topic_visible(topic):
+            self.topic_filter = topic.state
+        try:
+            self.settings.update({"last_topic_id": topic_id, "topic_filter": self.topic_filter})
+        except OSError:
+            self._toast("笔记已创建，主题偏好未能保存", 6000)
+        self._activate_topic(topic_id)
         self.refresh_topics()
-        if self.view != ("topic", topic_id):
-            self.view = ("topic", topic_id)
-            for i in range(self.topic_list.count()):
-                if self.topic_list.item(i).data(Qt.UserRole).id == topic_id:
-                    self.topic_list.blockSignals(True)
-                    self.topic_list.setCurrentRow(i)
-                    self.topic_list.blockSignals(False)
-                    break
         self._reload_notes(select_id=note.id, animate=True)
         self._open_document()
 
@@ -2018,10 +2124,8 @@ class MainWindow(QMainWindow):
             return
         archive = topic.state != "archived"
         label = "归档主题" if archive else "取消归档主题"
-        children = [n.id for n in self.lib.notes.values() if n.topic_id == topic.id]
-        with self.undoable(f"{label}「{topic.name}」", note_ids=children, topic_ids=[topic.id]):
-            self.lib.archive_topic(topic.id, archive)
-        self.refresh_topics()
+        if not self._change_topic(label, topic, self.lib.archive_topic, archive, include_notes=True):
+            return
         if self.view == ("topic", topic.id) and not self._topic_visible(topic):
             self.select_nav("all")
         else:
@@ -2032,7 +2136,8 @@ class MainWindow(QMainWindow):
         from .dialogs import SettingsDialog
 
         previous_font = self.settings.get("font_family", "宋体")
-        previous_size = self.settings.get("reading_size", 16)
+        default_size = METRICS["settings.size.default"]
+        previous_size = self.settings.get("reading_size", default_size)
         dlg = SettingsDialog(
             self,
             self.settings,
@@ -2048,14 +2153,15 @@ class MainWindow(QMainWindow):
 
         configure_motion(animations=self.settings.get("animations_enabled", True),
                          wheel_multiplier=self.settings.get("wheel_multiplier", 1.0))
-        set_reading_size(self.settings.get("reading_size", 16))
+        current_size = self.settings.get("reading_size", default_size)
+        set_reading_size(current_size)
         if dlg.theme_changed:
             self.set_theme(self.settings.get("theme_mode", "light"))
         want_sort = dlg.cmb_sort.currentData()
         if want_sort != getattr(self, "sort_mode", "created"):
             self.set_sort(want_sort)
         want_font = dlg.cmb_font.currentData()
-        if want_font != previous_font or self.settings.get("reading_size", 16) != previous_size:
+        if want_font != previous_font or current_size != previous_size:
             self.apply_font(want_font)
         sync_cfg = self.settings.get("sync") or {}
         if sync_cfg.get("enabled") and sync_cfg.get("autoSync", True) and not self._sync_paired():
@@ -2185,13 +2291,19 @@ class MainWindow(QMainWindow):
     def backup_dialog(self, *, owner=None):
         from .dialogs import BackupDialog
 
+        if self.autosync.running():
+            self._toast("后台同步正在运行，请稍后再打开备份。")
+            return
         if not self.save_now():
             return
-        d = BackupDialog(owner if owner is not None else self, self.lib)
-        if d.exec_() and d.restored:
-            self.editor.set_note(None)
-            self.refresh_topics()
-            self._reload_notes(animate=True)
+        self.autosync.pause()
+        try:
+            d = BackupDialog(owner if owner is not None else self, self.lib)
+            if d.exec_() and d.restored:
+                self.settings.load()
+                self._reload_library(already_loaded=True)
+        finally:
+            self.autosync.resume()
 
     def open_data_dir(self):
         from PyQt5.QtGui import QDesktopServices
@@ -2228,11 +2340,14 @@ class MainWindow(QMainWindow):
         finally:
             self.autosync.resume()
 
-    def _reload_library(self):
-        """同步恢复后重新读盘：内存里的旧库不能回写新库。"""
+    def _reload_library(self, *, already_loaded=False):
+        """同步或手动恢复后丢弃旧库的编辑和撤销记录。"""
         self.editor.set_note(None)
         try:
-            self.lib.load()
+            if not already_loaded:
+                self.lib.load()
+            if self.lib.load_error:
+                raise OSError(self.lib.load_error)
             self.undo_stack = UndoStack(self.lib)
         except Exception as exc:  # noqa: BLE001
             error(self, "重新读取笔记库失败", f"{exc}")
@@ -2308,15 +2423,19 @@ class MainWindow(QMainWindow):
     def set_sort(self, mode: str):
         if mode == getattr(self, "sort_mode", "updated"):
             return
+        try:
+            self.settings.set("sort_mode", mode)
+        except OSError:
+            self._sync_sort_menu()
+            self._toast("笔记排序未能保存，请检查设置目录后重试", 6000)
+            return
         with self.undoable("切换排序", state_keys=("sort_mode",)):
             self._apply_sort(mode)
 
     def _apply_sort(self, mode: str):
         """真正换排序方式（撤销栈恢复界面状态时也走这里，不再记录一遍）。"""
         self.sort_mode = mode
-        self.settings.set("sort_mode", mode)
-        self._sync_sort_menu()
-        self._reload_notes(animate=True)
+        self._reload_notes(animate=True, preserve_scroll=True)
 
     def _sync_sort_menu(self):
         labels = {"updated": "最近更新", "created": "最近创建", "title": "标题"}
@@ -2372,7 +2491,7 @@ class MainWindow(QMainWindow):
             pass
         # 换过显示器 / 拔掉外接屏后，上次的位置可能落在屏幕外，捡回来
         if not self._on_screen():
-            self.resize(1280, 830)
+            self.resize(METRICS["size.workW"], METRICS["size.workH"])
             self._center_on_screen()
 
     def _on_screen(self) -> bool:
@@ -2471,9 +2590,10 @@ class MainWindow(QMainWindow):
         document = getattr(self, "document_page", None)
         if rail is not None and document is not None:
             compact = self.width() < 960
-            width = 174 if compact else 214
+            width = 174 if compact else METRICS["size.rail"]
             if rail.width() != width:
                 rail.setFixedWidth(width)
+                self.title_bar.brand.setFixedWidth(width - METRICS["size.stroke"])
                 inset = 19 if compact else 30
                 document.widget().layout().setContentsMargins(inset, 15, inset - 1, 18)
         if hasattr(self, "notice"):
@@ -2493,7 +2613,7 @@ class MainWindow(QMainWindow):
             if self.workspace.currentWidget() is self.document_page:
                 self.editor.focus_document()
             else:
-                (self.note_list if self.note_list.count() else self.nav).setFocus()
+                self._focus_library()
 
     def changeEvent(self, e):  # noqa: N802
         if e.type() == QEvent.WindowStateChange:

@@ -76,7 +76,7 @@ from .theme import C, ChoiceBox, NOTE_COLORS, color_icon, reading_font, reading_
 from .thumbnails import file_revision, rounded_thumbnail
 from .motion import FAST, SmoothWheel, fade_in
 from .visuals import glyph
-from .widgets import AutoFadeScrollBar, human_time
+from .widgets import AutoFadeScrollBar, ContextList, human_time
 
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
@@ -89,7 +89,7 @@ def _image_paths(source) -> list[str]:
     return [path for path in paths if Path(path).suffix.lower() in IMAGE_EXTS]
 
 
-class ImageWall(QListWidget):
+class ImageWall(ContextList):
     """图片墙：可以拖入图片文件、Ctrl+V 粘贴、Delete 删除选中项。"""
 
     filesDropped = pyqtSignal(list)
@@ -469,7 +469,6 @@ class NoteEditor(QWidget):
         self.btn_remind.clicked.connect(self._on_remind)
         topline.addWidget(self.btn_remind)
         self.btn_more = QToolButton(objectName="NoteAction")
-        self.btn_more.setText("⋯")
         self.btn_more.setToolTip("笔记操作")
         self.btn_more.setAccessibleName("笔记操作")
         self.btn_more.clicked.connect(self.actionsRequested.emit)
@@ -480,6 +479,7 @@ class NoteEditor(QWidget):
         title_row = QHBoxLayout(self.title_wrap)
         title_row.setContentsMargins(0, 0, 0, 0)
         self.title_edit = QLineEdit(objectName="NoteTitle")
+        self.title_edit.setAccessibleName("笔记标题")
         self.title_edit.setPlaceholderText("输入标题")
         self.title_edit.textChanged.connect(self._on_title_changed)
         title_row.addWidget(self.title_edit)
@@ -596,6 +596,7 @@ class NoteEditor(QWidget):
         self.splitter.setChildrenCollapsible(False)
 
         self.edit = MarkdownEdit("开始写点什么……")
+        self.edit.setAccessibleName("Markdown 正文")
         self._source_wheel = SmoothWheel(self.edit, wheel_scale=0.5, wheel_duration=175)
         self.edit.document().contentsChange.connect(
             lambda pos, removed, added: self._search.edited(self.edit, pos, removed, added))
@@ -604,6 +605,7 @@ class NoteEditor(QWidget):
         self.edit.imagePasted.connect(self._paste_image)
         self.edit_panel = self._text_panel(self.edit, "Markdown", "SourceSheet")
         self.preview = QTextBrowser(objectName="Preview")
+        self.preview.setAccessibleName("正文预览")
         self.preview.setFont(reading_font(self.preview.font(), reading_size()))
         self._preview_wheel = SmoothWheel(self.preview, wheel_scale=0.5, wheel_duration=175)
         self.preview.setOpenExternalLinks(True)
@@ -797,7 +799,9 @@ class NoteEditor(QWidget):
         self.wall.setWordWrap(True)
         self.wall.setObjectName("Wall")
         self.wall.setVerticalScrollBar(AutoFadeScrollBar(Qt.Vertical, self.wall))
-        self.wall.itemDoubleClicked.connect(self._open_viewer)
+        self.wall.itemActivated.connect(self._open_viewer)
+        self.wall.setAccessibleName("图片列表")
+        self.wall.setAccessibleDescription("双击或按 Enter 查看大图，按 Shift+F10 打开图片菜单")
         self.wall.setContextMenuPolicy(Qt.CustomContextMenu)
         self.wall.customContextMenuRequested.connect(self._wall_menu)
         page.addWidget(self.wall, 1)
@@ -805,6 +809,7 @@ class NoteEditor(QWidget):
 
         card, fields = self._field_card("图片说明")
         self.gallery_desc = MarkdownEdit("给这组图片写点说明……")
+        self.gallery_desc.setAccessibleName("图片说明")
         self.gallery_desc.setObjectName("FieldDescription")
         self.gallery_desc.textChanged.connect(self._on_desc_changed)
         fields.addWidget(self.gallery_desc, 1)
@@ -822,6 +827,7 @@ class NoteEditor(QWidget):
         account_row = QHBoxLayout()
         account_row.setSpacing(5)
         self.account_edit = QLineEdit()
+        self.account_edit.setAccessibleName("账号")
         self.account_edit.setPlaceholderText("未填写")
         self.account_edit.textChanged.connect(self._on_field_changed)
         account_row.addWidget(self.account_edit, 1)
@@ -836,6 +842,7 @@ class NoteEditor(QWidget):
         pw_row = QHBoxLayout()
         pw_row.setSpacing(5)
         self.password_edit = QLineEdit()
+        self.password_edit.setAccessibleName("密码")
         self.password_edit.setEchoMode(QLineEdit.Password)
         self.password_edit.setPlaceholderText("未设置")
         self.password_edit.textChanged.connect(self._on_password_typed)
@@ -871,6 +878,7 @@ class NoteEditor(QWidget):
 
         remark_card, remark = self._field_card("账号备注")
         self.remark_edit = QLineEdit()
+        self.remark_edit.setAccessibleName("账号备注")
         self.remark_edit.setPlaceholderText("例如账号的用途")
         self.remark_edit.textChanged.connect(self._on_field_changed)
         remark.addWidget(self.remark_edit)
@@ -1054,6 +1062,7 @@ class NoteEditor(QWidget):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.url_edit = QLineEdit()
+        self.url_edit.setAccessibleName("链接地址")
         self.url_edit.setPlaceholderText("https://")
         self.url_edit.textChanged.connect(self._on_field_changed)
         row.addWidget(self.url_edit, 1)
@@ -1065,6 +1074,7 @@ class NoteEditor(QWidget):
 
         description_card, description = self._field_card("链接说明")
         self.link_desc = MarkdownEdit("写下这条链接的说明……")
+        self.link_desc.setAccessibleName("链接说明")
         self.link_desc.setObjectName("FieldDescription")
         self.link_desc.textChanged.connect(self._on_desc_changed)
         description.addWidget(self.link_desc, 1)
@@ -1129,6 +1139,7 @@ class NoteEditor(QWidget):
 
         description_card, description = self._field_card("这个日子的说明")
         self.date_desc = MarkdownEdit("写下这个日子对你的意义……")
+        self.date_desc.setAccessibleName("日期说明")
         self.date_desc.setObjectName("FieldDescription")
         self.date_desc.textChanged.connect(self._on_desc_changed)
         description.addWidget(self.date_desc, 1)
@@ -1261,6 +1272,7 @@ class NoteEditor(QWidget):
 
     def _sync_editor_icons(self):
         self.btn_pin.setIcon(glyph("pin"))
+        self.btn_more.setIcon(glyph("dots"))
         self.add_images_button.setIcon(glyph("add", "on_accent"))
         self.date_icon.setPixmap(glyph("date", "accent_text").pixmap(27))
         for key, button in self._toolbar_icons.items():
@@ -1276,7 +1288,9 @@ class NoteEditor(QWidget):
         for action in self.btn_color.menu().actions():
             action.setChecked(action.data() == self.note.color)
         self.btn_pin.setChecked(bool(self.note.pinned_at))
-        self.btn_pin.setToolTip("取消置顶" if self.note.pinned_at else "置顶")
+        pin_action = "取消置顶" if self.note.pinned_at else "置顶"
+        self.btn_pin.setToolTip(pin_action)
+        self.btn_pin.setAccessibleName(pin_action)
         self._sync_remind()
         readonly = self.note.state == "trash" or self.note.id in self.lib.unreadable
         if self._readonly != readonly:
@@ -1483,11 +1497,12 @@ class NoteEditor(QWidget):
                     item.setText("无法读取图片")
             item.setData(Qt.UserRole, str(p))
             item.setData(Qt.UserRole + 1, rel)
-            item.setToolTip(Path(rel).name)
+            name = Path(rel).name
+            item.setToolTip(name)
+            item.setData(Qt.AccessibleTextRole, f"{name}，{item.text()}" if item.text() else name)
             self.wall.addItem(item)
         n = len(self.note.images)
         self.gallery_hint.setText(f"{n} 张" if n else "可拖入或粘贴")
-        self.wall.setAccessibleName("图片列表，双击查看大图")
 
     def _open_viewer(self, item: QListWidgetItem):
         paths = [self.wall.item(i).data(Qt.UserRole) for i in range(self.wall.count())]
@@ -1506,11 +1521,11 @@ class NoteEditor(QWidget):
         if not item:
             if self._readonly:
                 return
-            add = menu.addAction("添加图片…")
-            paste = menu.addAction("粘贴图片\tCtrl+V")
+            add = menu.addAction(glyph("image"), "添加图片…")
+            paste = menu.addAction(glyph("paste"), "粘贴图片\tCtrl+V")
             source = QApplication.clipboard().mimeData()
             paste.setEnabled(bool(source and (source.hasImage() or _image_paths(source))))
-            action = menu.exec_(self.wall.viewport().mapToGlobal(pos))
+            action = self.wall.exec_context_menu(menu, self.wall.viewport().mapToGlobal(pos))
             if self.note is note and not self._readonly:
                 if action is add:
                     self._pick_images()
@@ -1518,16 +1533,22 @@ class NoteEditor(QWidget):
                     self._paste_wall_image()
             return
 
-        a_view = menu.addAction("查看大图")
-        a_save = menu.addAction("图片另存为…")
-        a_copy = menu.addAction("复制图片")
+        a_view = menu.addAction(glyph("eye"), "查看大图")
+        a_save = menu.addAction(glyph("download"), "图片另存为…")
+        a_copy = menu.addAction(glyph("copy"), "复制图片")
+        present = Path(item.data(Qt.UserRole)).is_file()
+        readable = present and not item.icon().isNull()
+        a_view.setEnabled(readable)
+        a_save.setEnabled(present)
+        a_copy.setEnabled(readable)
         a_remove = None
         if not self._readonly:
             menu.addSeparator()
-            a_remove = menu.addAction("移除这张图片")
+            a_remove = menu.addAction(glyph("trash"), "移除这张图片")
+            a_remove.setProperty("destructive", True)
         index = QPersistentModelIndex(self.wall.indexAt(pos))
-        act = menu.exec_(self.wall.viewport().mapToGlobal(pos))
-        if not act or self.note is not note or not index.isValid():
+        act = self.wall.exec_context_menu(menu, self.wall.viewport().mapToGlobal(pos))
+        if not act or not act.isEnabled() or self.note is not note or not index.isValid():
             return
         if act is a_view:
             self._open_viewer(item)

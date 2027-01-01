@@ -18,6 +18,7 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import QApplication, QListView, QListWidget, QListWidgetItem, QScrollBar, QStyledItemDelegate, QStyle
 
+from .hanlin_base import METRICS
 from .motion import FAST, REORDER, SLOW, duration, mix
 
 from ..store import TYPE_LABELS
@@ -150,7 +151,7 @@ class NoteCardDelegate(QStyledItemDelegate):
         border = mix(C["card_border"], C["accent"], 0.65 * hv)
         if selected or focused:
             border = QColor(C["accent"])
-        painter.setPen(QPen(border, 1.8 if focused else 1.2 if selected else 1))
+        painter.setPen(QPen(border, METRICS["size.focus"] if focused else 1.2 if selected else 1))
         painter.drawRoundedRect(card, 11, 11)
 
         left, top = round(card.left() + 15), round(card.top() + 12)
@@ -162,7 +163,7 @@ class NoteCardDelegate(QStyledItemDelegate):
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(color)
                 painter.drawRoundedRect(QRectF(card.left() + 1, top + 31, 3, 34), 1.5, 1.5)
-        marker = QRect(left, top, 26, 26)
+        marker = QRect(left, top, METRICS["size.mark"], METRICS["size.mark"])
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(C["checked_bg"]) if selected else mix(C["card_soft"], C["hover_bg"], hv))
         painter.drawRoundedRect(QRectF(marker), 6, 6)
@@ -365,6 +366,10 @@ class TopicDelegate(QStyledItemDelegate):
             painter.setPen(Qt.NoPen)
             painter.setBrush(mix(C["paper_alt"], C["hover_bg"], hv))
             painter.drawRoundedRect(r, 8, 8)
+        if not reordering and option.state & QStyle.State_HasFocus:
+            painter.setPen(QPen(QColor(C["accent_text"]), METRICS["size.focus"]))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(r, METRICS["radius.card"], METRICS["radius.card"])
         cnt = self.counts.get(topic.id, 0)
         archived = getattr(topic, "state", "active") == "archived"
         name_font = QFont(option.font)
@@ -374,24 +379,29 @@ class TopicDelegate(QStyledItemDelegate):
         name_color = C["faint"] if archived else C["ink"]
         painter.setPen(QColor(C["accent_text"] if selected else name_color))
         fm = QFontMetrics(name_font)
-        name = fm.elidedText(topic.name, Qt.ElideRight, r.width() - 67)
+        sorting = getattr(self.parent(), "reordering", False)
+        count_right = r.right() - (20 if sorting else 11)
+        meta = QFont(option.font)
+        meta.setPixelSize(10)
+        count_width = QFontMetrics(meta).horizontalAdvance(str(cnt)) if cnt else 0
+        name_width = max(0, count_right - count_width - r.left() - 40)
+        name = fm.elidedText(topic.name, Qt.ElideRight, name_width)
         center = r.center().y()
         glyph("folder", "accent_text" if selected else "muted").paint(
             painter, QRect(r.left() + 9, center - 8, 16, 16)
         )
         painter.drawText(
-            QRect(r.left() + 34, r.top(), r.width() - 57, r.height()),
+            QRect(r.left() + 34, r.top(), name_width, r.height()),
             Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine,
             name,
         )
 
         if cnt:
-            meta = QFont(option.font)
-            meta.setPixelSize(10)
             painter.setFont(meta)
             painter.setPen(QColor(C["accent_text"] if selected else C["faint"]))
-            painter.drawText(QRect(r.right() - 41, r.top(), 30, r.height()), Qt.AlignRight | Qt.AlignVCenter, str(cnt))
-        if getattr(self.parent(), "reordering", False):
+            count_rect = QRect(count_right - count_width, r.top(), count_width, r.height())
+            painter.drawText(count_rect, Qt.AlignRight | Qt.AlignVCenter, str(cnt))
+        if sorting:
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(C["accent_text"] if floating else C["faint"]))
             for x in (r.right() - 12, r.right() - 8):
@@ -447,7 +457,47 @@ class AutoFadeScrollBar(QScrollBar):
         super().leaveEvent(event)
 
 
-class NoteList(QListWidget):
+class ContextList(QListWidget):
+    """菜单键和 Shift+F10 作用于当前项，鼠标菜单仍按命中位置操作。"""
+
+    _keyboard_menu = False
+
+    def keyPressEvent(self, event):  # noqa: N802
+        menu_key = event.key() == Qt.Key_Menu or (
+            event.key() == Qt.Key_F10 and event.modifiers() == Qt.ShiftModifier
+        )
+        if not menu_key:
+            super().keyPressEvent(event)
+            return
+        event.accept()
+        item = self.currentItem()
+        if item is None:
+            if self.count():
+                return
+            pos = self.viewport().rect().topLeft()
+        else:
+            self.scrollToItem(item)
+            rect = self.visualItemRect(item).intersected(self.viewport().rect())
+            if not rect.isValid():
+                return
+            pos = rect.center()
+        self._keyboard_menu = True
+        try:
+            self.customContextMenuRequested.emit(pos)
+        finally:
+            self._keyboard_menu = False
+
+    def exec_context_menu(self, menu, global_pos):
+        if self._keyboard_menu:
+            for action in menu.actions():
+                if (action.isVisible() and action.isEnabled() and not action.isSeparator()
+                        and not action.property("destructive")):
+                    menu.setActiveAction(action)
+                    break
+        return menu.exec_(global_pos)
+
+
+class NoteList(ContextList):
     """支持键盘、多选及跨主题拖动的自适应网格。"""
 
     MIME = "application/x-hanlin-note"
@@ -511,12 +561,6 @@ class NoteList(QListWidget):
             self._may_open = False
 
     def keyPressEvent(self, e):  # noqa: N802
-        if self.currentItem() and (e.key() == Qt.Key_Menu or
-                                   e.key() == Qt.Key_F10 and e.modifiers() == Qt.ShiftModifier):
-            self.scrollToItem(self.currentItem())
-            self.customContextMenuRequested.emit(self.visualItemRect(self.currentItem()).center())
-            e.accept()
-            return
         if e.key() in (Qt.Key_Return, Qt.Key_Enter) and self.open_on_click and self.currentItem():
             self.openRequested.emit(self.currentItem())
             return
@@ -545,7 +589,7 @@ class NoteList(QListWidget):
         drag.exec_(Qt.MoveAction)
 
 
-class TopicList(QListWidget):
+class TopicList(ContextList):
     """接受拖来的笔记，并高亮接收该笔记的主题。"""
 
     notesDropped = pyqtSignal(list, str)
@@ -577,6 +621,9 @@ class TopicList(QListWidget):
     def set_reordering(self, enabled):
         self.cancel_reorder()
         self.reordering = enabled
+        self.setAccessibleDescription(
+            "Alt+上、下方向键移动主题，Esc 完成排序" if enabled else "按 Shift+F10 打开主题菜单"
+        )
         self.viewport().setCursor(Qt.OpenHandCursor if enabled else Qt.ArrowCursor)
         self.viewport().update()
 
@@ -636,6 +683,16 @@ class TopicList(QListWidget):
         super().focusOutEvent(event)
 
     def keyPressEvent(self, event):  # noqa: N802
+        if (self.reordering and event.modifiers() == Qt.AltModifier
+                and event.key() in (Qt.Key_Up, Qt.Key_Down)):
+            source = self.currentRow()
+            target = source + (1 if event.key() == Qt.Key_Down else -1)
+            if self._press is None and source >= 0 and 0 <= target < self.count():
+                self.topicMoved.emit(source, target)
+                if self.currentItem() is not None:
+                    self.scrollToItem(self.currentItem())
+            event.accept()
+            return
         if self.reordering and event.key() == Qt.Key_Escape:
             if self._press is not None:
                 self.cancel_reorder()

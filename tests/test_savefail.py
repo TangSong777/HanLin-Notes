@@ -36,6 +36,23 @@ n = lib.add_note(t.id, "note")
 other = lib.add_note(t.id, "note", content="第二条笔记")
 lib.set_content(n.id, "初始")
 lib.save()
+extra = lib.add_topic("排序锚点")
+before = [(topic.name, topic.order, topic.updated_at) for topic in lib.sorted_topics()]
+with patch.object(lib, "save", side_effect=PermissionError("index busy")):
+    for label, change in (
+        ("主题改名", lambda: lib.rename_topic(t.id, "未保存的名称")),
+        ("主题排序", lambda: lib.reorder_topics([extra.id, t.id])),
+    ):
+        try:
+            change()
+        except PermissionError:
+            check(label + "写入失败恢复原对象和顺序",
+                  before == [(item.name, item.order, item.updated_at) for item in lib.sorted_topics()]
+                  and lib.topics[t.id] is t)
+        else:
+            check(label + "应报告写入失败", False)
+lib.reorder_topics([extra.id, t.id])
+check("重试移动到正确位置", [x.id for x in Library(ROOT).load().sorted_topics()] == [extra.id, t.id])
 save = lib.save
 w = MainWindow(lib)
 w.editor.set_note(lib.notes[n.id])

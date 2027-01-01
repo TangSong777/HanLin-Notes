@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from .file_io import replace_retry as _replace_retry
+from .file_io import replace_retry as _replace_retry, write_atomic
 from .history import NoteHistory
 from .transfer import attachment_names
 from .vault import Vault, VaultError
@@ -350,6 +350,7 @@ class Library:
         self._search_bodies: dict[str, str] = {}
         self._search_bytes = 0
         self.load_error: str | None = None
+        self.broken_index: Path | None = None
         self.bad_files: list[str] = []
         self.unreadable: set[str] = set()
         self._dirty = False
@@ -412,32 +413,67 @@ class Library:
                 bodies[nid] = raw.decode("utf-8", "replace")
         return bodies, bad
 
-    def load(self) -> "Library":
+    @staticmethod
+    def index_records(data: dict) -> tuple[dict[str, Topic], dict[str, Note]]:
+        """本地索引和备份使用相同的结构检查。保留导入时的原始标识。"""
+        def records(key, model):
+            if not isinstance(data, dict) or not isinstance(data.get(key), list):
+                raise ValueError(f"索引缺少 {key} 列表")
+            result = {}
+            for item in data[key]:
+                uid = item.get("id") if isinstance(item, dict) else None
+                if not isinstance(uid, str) or not uid or uid in result:
+                    raise ValueError(f"{key} 的标识无效或重复")
+                if model is Note and any(c in uid for c in "/\\:\0"):
+                    raise ValueError("笔记标识不能用作文件名")
+                result[uid] = model(**item)
+            return result
+
+        return records("topics", Topic), records("notes", Note)
+
+    def _read_index(self):
         self.notes_dir.mkdir(parents=True, exist_ok=True)
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            text = self._load_text(self.json_path)
+        except FileNotFoundError:
+            if (self.notes or self.topics or self.json_path.exists()
+                    or any(name.lower().endswith(".md") for name in os.listdir(self.notes_dir))
+                    or any(name.startswith("library.json.broken-") for name in os.listdir(self.root))):
+                raise
+            return None
+        data = json.loads(text)
+        topics, notes = self.index_records(data)
+        return data, topics, notes
+
+    def load(self) -> "Library":
         self.load_error = None
+        self.broken_index = None
         self.bad_files = []
         self._saved_signature = None
-        if not self.json_path.exists():
-            return self
         try:
-            data = json.loads(self._load_text(self.json_path))
-        except VaultError as exc:
-            # 库是加密的但还没解锁：保持空库状态，由启动流程先问口令
-            self.load_error = f"VaultError: {exc}"
-            return self
-        except (OSError, ValueError) as exc:
-            # 元数据坏了：留档后以空库启动，别让程序连窗口都打不开
+            index = self._read_index()
+            if index is None:
+                return self
+            data, topics, notes = index
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            # 只对确实无法解码的原始索引留档。原件留在原位，重启仍能辨认坏库。
             self.load_error = f"{type(exc).__name__}: {exc}"
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            broken = self.root / f"library.json.broken-{stamp}"
             try:
-                self.json_path.rename(broken)
-            except OSError:
-                pass
+                raw = self.json_path.read_bytes()
+                original = exc.doc.encode("utf-8") if isinstance(exc, json.JSONDecodeError) else exc.object
+                if self.vault.open_bytes(raw, "library.json") == original:
+                    digest = hashlib.sha256(raw).hexdigest()[:16]
+                    broken = self.root / f"library.json.broken-{digest}"
+                    write_atomic(broken, raw)
+                    self.broken_index = broken
+            except (OSError, VaultError, ValueError) as archive_error:
+                self.load_error = str(archive_error)
             return self
-        topics = {t["id"]: Topic(**t) for t in data.get("topics", [])}
-        notes = {n["id"]: Note(**n) for n in data.get("notes", [])}
+        except (OSError, VaultError, ValueError, TypeError, RecursionError) as exc:
+            # 文件占用、尚未解锁或版本不兼容都不能用旧备份覆盖。
+            self.load_error = f"{type(exc).__name__}: {exc}"
+            return self
         # 一次列目录代替逐条查询文件是否存在。
         ids = list(notes)
         try:
@@ -464,7 +500,22 @@ class Library:
         self._saved_signature = json.dumps({**data, "savedAt": ""}, ensure_ascii=False, separators=(",", ":"))
         return self
 
+    def adopt_restored(self, staged: "Library") -> None:
+        """接管完整验证过的内存快照。历史和后续写入仍指向当前目录。"""
+        self.vault.adopt_unlock(staged.vault)
+        self.notes, self.topics = staged.notes, staged.topics
+        self._content = staged._content
+        self._saved_signature = staged._saved_signature
+        self._dirty = False
+        self.load_error = None
+        self.broken_index = None
+        self.bad_files = []
+        self.unreadable.clear()
+        self._clear_search_cache()
+
     def save(self) -> None:
+        if self.load_error:
+            raise OSError("笔记索引尚未正常读取，请重新打开笔记库。")
         self.root.mkdir(parents=True, exist_ok=True)
         self.notes_dir.mkdir(parents=True, exist_ok=True)
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
@@ -892,9 +943,14 @@ class Library:
         t = self.topics.get(topic_id)
         if not t:
             return
+        previous = t.name, t.updated_at
         t.name = name.strip() or t.name
         t.updated_at = now_iso()
-        self.save()
+        try:
+            self.save()
+        except Exception:
+            t.name, t.updated_at = previous
+            raise
 
     @contextmanager
     def _topic_change(self, topic: Topic):
@@ -994,10 +1050,16 @@ class Library:
         return self._purge_notes(ids, topic_id=topic_id)
 
     def reorder_topics(self, ordered_ids: list[str]) -> None:
-        for i, tid in enumerate(ordered_ids):
-            if tid in self.topics:
-                self.topics[tid].order = float(i)
-        self.save()
+        previous = {tid: self.topics[tid].order for tid in ordered_ids if tid in self.topics}
+        try:
+            for i, tid in enumerate(ordered_ids):
+                if tid in previous:
+                    self.topics[tid].order = float(i)
+            self.save()
+        except Exception:
+            for tid, order in previous.items():
+                self.topics[tid].order = order
+            raise
 
     def add_note(self, topic_id: str, type: str = "note", content: str = "", title: str | None = None) -> Note:
         draft = Note(id="", topic_id=topic_id, type=type, title=title)

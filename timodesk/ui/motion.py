@@ -12,11 +12,13 @@ from PyQt5.QtCore import QEasingCurve, QEvent, QObject, QPropertyAnimation, QVar
 from PyQt5.QtGui import QColor, QCursor
 from PyQt5.QtWidgets import QApplication, QGraphicsOpacityEffect
 
+from .hanlin_base import METRICS
+
 # 时长（毫秒）：FAST 用于 hover / 状态微调，BASE 用于页面与弹窗，SLOW 用于较大的位移。
-FAST = 130
-BASE = 190
+FAST = METRICS["motion.fast"]
+BASE = METRICS["motion.page"]
 SLOW = 240
-REORDER = 160
+REORDER = METRICS["motion.move"]
 _animations_enabled = True
 _wheel_multiplier = 1.0
 

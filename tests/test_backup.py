@@ -61,6 +61,40 @@ check("恢复前留了现场备份", len(backup.list_all(root)) >= 2)
 check("笔记仍在", n.id in lib.notes)
 check("主题仍在", t.id in lib.topics)
 
+# 备份校验和落盘都必须成功，才能替换当前笔记。
+lib.set_content(n.id, "需要保留的最新内容")
+lib.save()
+before = lib.json_path.read_bytes()
+missing = root / "incomplete.zip"
+with zipfile.ZipFile(missing, "w") as archive:
+    archive.writestr("library.json", before)
+try:
+    backup.restore(lib, missing)
+except ValueError:
+    check("备份缺少正文时保留当前库", lib.json_path.read_bytes() == before
+          and Library(root).load().content(n.id) == "需要保留的最新内容")
+else:
+    check("拒绝不完整的备份", False)
+
+replace = backup.replace_retry
+
+
+def fail_last(source, target):
+    if source.parent.name == "new" and source.name == "library.json":
+        raise PermissionError("测试：最后一步索引无法就位")
+    replace(source, target)
+
+
+try:
+    with patch.object(backup, "replace_retry", side_effect=fail_last):
+        backup.restore(lib, p)
+except PermissionError:
+    check("索引提交失败时归还原正文和索引", lib.json_path.read_bytes() == before
+          and Library(root).load().content(n.id) == "需要保留的最新内容"
+          and not list(root.glob(".hanlin-restore-*")))
+else:
+    check("拒绝未完成的恢复", False)
+
 # 7. 轻备份与完整备份分开保留：前者 5 份，后者 2 份
 for i in range(9):
     backup.create(lib, stamp=f"2020010{i % 9 + 1}-1200{i:02d}", include_attachments=False)
@@ -131,6 +165,30 @@ check("未加密备份恢复后清单被清掉", not (enc / "vault.json").exists
 lib3.load()
 bodies = [(lib3.content(x.id) or "").strip() for x in lib3.notes.values()]
 check("恢复后库能正常读", bool(bodies) and any(bodies))
+
+# 验证先解锁再替换，以及从备份切回同一整库时的状态传递。
+lib3.vault.init("backup-only-2027")
+sealed_backup = backup.create(lib3)
+encrypted_id = next(iter(lib3.notes))
+unchanged = lib.json_path.read_bytes()
+check("取消解锁后保留原库", not backup.restore(lib, sealed_backup, unlock=lambda vault: False)
+      and lib.json_path.read_bytes() == unchanged)
+
+
+def unlock(vault):
+    vault.unlock("backup-only-2027")
+    return True
+
+
+backup.restore(lib, sealed_backup, unlock=unlock)
+check("加密备份切换后可读", lib.vault.enabled() and lib.vault.unlocked
+      and lib.content(encrypted_id) == lib3.content(encrypted_id))
+lib.set_content(encrypted_id, "恢复后继续写入")
+lib.save()
+check("后续正文仍加密且可重新读取", "恢复后继续写入".encode() not in lib.note_path(encrypted_id).read_bytes()
+      and Library(root).load().content(encrypted_id) == "恢复后继续写入")
+check("同一加密库可再次恢复", backup.restore(lib, sealed_backup)
+      and lib.content(encrypted_id) == lib3.content(encrypted_id))
 
 # 打包过程中修改已读文件，不能发布混合了两版正文和索引的压缩包。
 from timodesk.app import _schedule_backup

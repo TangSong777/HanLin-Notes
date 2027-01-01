@@ -8,12 +8,18 @@ from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QAbstractButton,
     QComboBox,
+    QLineEdit,
+    QMenu,
+    QPlainTextEdit,
     QProxyStyle,
     QSpinBox,
     QStyle,
     QStyleOptionComboBox,
     QStyleOptionSpinBox,
+    QTextEdit,
 )
+
+from .hanlin_base import METRICS
 
 LIGHT = {
     "canvas": "#f4efea",
@@ -91,15 +97,15 @@ DARK = {
 
 C = dict(LIGHT)
 _mode = "light"
-READING_SIZE = 16
+READING_SIZE = METRICS["settings.size.default"]
 
 
 def set_reading_size(pixels) -> int:
     global READING_SIZE
     try:
-        READING_SIZE = max(12, min(28, int(pixels)))
+        READING_SIZE = max(METRICS["settings.size.min"], min(METRICS["settings.size.max"], int(pixels)))
     except (TypeError, ValueError, OverflowError):
-        READING_SIZE = 16
+        READING_SIZE = METRICS["settings.size.default"]
     return READING_SIZE
 
 
@@ -129,23 +135,26 @@ def is_dark() -> bool:
 class _EditMenuTranslator(QTranslator):
     """统一单行输入、正文和预览的原生菜单，保留 Qt 的动作和快捷键。"""
 
-    labels = {
-        "&Undo": "撤销(&U)",
-        "&Redo": "重做(&R)",
-        "Cu&t": "剪切(&T)",
-        "&Copy": "复制(&C)",
-        "&Paste": "粘贴(&P)",
-        "Delete": "删除",
-        "Select All": "全选",
-        "Copy &Link Location": "复制链接地址(&L)",
+    commands = {
+        "&Undo": ("撤销(&U)", "undo"),
+        "&Redo": ("重做(&R)", "redo"),
+        "Cu&t": ("剪切(&T)", "cut"),
+        "&Copy": ("复制(&C)", "copy"),
+        "&Paste": ("粘贴(&P)", "paste"),
+        "Delete": ("删除", "trash"),
+        "Select All": ("全选", "select"),
+        "Copy &Link Location": ("复制链接地址(&L)", "link"),
     }
+    icons = {caption: name for caption, name in commands.values()}
 
     def isEmpty(self):  # noqa: N802
         return False
 
     def translate(self, context, source_text, disambiguation=None, n=-1):
         if context in ("QLineEdit", "QWidgetTextControl"):
-            return self.labels.get(source_text)
+            command = self.commands.get(source_text)
+            if command:
+                return command[0]
         return None
 
 
@@ -155,6 +164,14 @@ class _HanLinStyle(QProxyStyle):
     def polish(self, target):
         if isinstance(target, QAbstractButton) and not target.testAttribute(Qt.WA_SetCursor):
             target.setCursor(Qt.PointingHandCursor)
+        if isinstance(target, QMenu) and isinstance(target.parentWidget(), (QLineEdit, QPlainTextEdit, QTextEdit)):
+            from .visuals import glyph
+
+            # 保留 Qt 原生动作、快捷键及密码 / 只读字段的禁用判断。
+            for action in target.actions():
+                name = _EditMenuTranslator.icons.get(action.text().partition("\t")[0])
+                if name:
+                    action.setIcon(glyph(name))
         return super().polish(target)
 
     def drawPrimitive(self, element, option, painter, widget=None):
@@ -421,10 +438,11 @@ QToolButton#NewTypeBtn::menu-indicator {{ image: none; width: 0; }}
 QToolButton#RailIcon {{ padding: 4px; }}
 QToolButton#DataButton {{ padding: 8px 9px; text-align: left; }}
 QToolButton#CornerLink {{
-    border: none; background: transparent; padding: 1px 0;
+    border: 1px solid transparent; background: transparent; padding: 0;
     color: {C['muted']}; font-size: {int(11 * s)}px;
 }}
 QToolButton#CornerLink:hover {{ color: {C['accent_text']}; background: {C['hover_bg']}; }}
+QToolButton#CornerLink:focus {{ border-color: {C['accent_text']}; }}
 QToolButton#CornerLink:checked {{ color: {C['accent_text']}; font-weight: 600; }}
 #SideSection {{ color: {C['muted']}; font-size: {int(11 * s)}px; font-weight: 600; padding: 2px 6px; }}
 QListWidget#TopicList, QListWidget#NavList {{ background: transparent; border: none; }}
@@ -435,6 +453,7 @@ QListWidget#NavList::item {{
 QListWidget#NavList::item:selected {{
     background: {C['checked_bg']}; color: {C['accent_text']}; border-left: 2px solid {C['accent']};
 }}
+QListWidget#NavList::item:focus {{ border-color: {C['accent_text']}; }}
 QListWidget#NavList::item:hover:!selected {{ background: {C['hover_bg']}; color: {C['accent_text']}; }}
 #CollectionHeader {{ border-bottom: 1px solid {C['card_border_strong']}; }}
 QLabel#CollectionTitle {{ font-size: {int(31 * s)}px; }}
@@ -588,12 +607,12 @@ QPushButton:focus, QPushButton#Plain:focus, QPushButton#Primary:focus, QToolButt
 }}
 
 /* ---------- 滚动条 ---------- */
-QScrollBar:vertical {{ background: transparent; width: 10px; margin: 5px 2px; }}
+QScrollBar:vertical {{ background: transparent; width: {METRICS['size.scroll']}px; margin: 5px 2px; }}
 QScrollBar::handle:vertical {{ background: {C['scroll']}; border-radius: 3px; min-height: 24px; }}
 QScrollBar::handle:vertical:hover {{ background: {C['scroll_hover']}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px 5px; }}
+QScrollBar:horizontal {{ background: transparent; height: {METRICS['size.scroll']}px; margin: 2px 5px; }}
 QScrollBar::handle:horizontal {{ background: {C['scroll']}; border-radius: 3px; min-width: 24px; }}
 QScrollBar::handle:horizontal:hover {{ background: {C['scroll_hover']}; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
@@ -601,15 +620,15 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: 
 
 /* ---------- 菜单 ---------- */
 QMenu {{
-    background: {C['card']}; border: 1px solid {C['card_border']}; border-radius: 10px; padding: 4px;
+    background: {C['card']}; border: 1px solid {C['card_border']}; border-radius: {METRICS['radius.context']}px; padding: 4px;
 }}
-QMenu::item {{ padding: 7px 8px 7px 10px; border-radius: 6px; }}
-QMenu::item:selected {{ background: {C['checked_bg']}; color: {C['accent_text']}; }}
+QMenu::item {{ padding: 7px 8px 7px 10px; border-radius: {METRICS['radius.menuItem']}px; }}
+QMenu::item:selected:enabled {{ background: {C['checked_bg']}; color: {C['accent_text']}; }}
 QMenu::item:disabled {{ color: {C['faint']}; }}
 QMenu::separator {{ height: 1px; background: {C['line']}; margin: 5px 8px; }}
 
 QToolTip {{
-    background: {C['card']}; color: {C['ink']}; border: 1px solid {C['card_border']}; padding: 6px 9px; border-radius: 7px;
+    background: {C['card']}; color: {C['ink']}; border: 1px solid {C['card_border']}; padding: 6px 9px; border-radius: {METRICS['radius.tip']}px;
 }}
 
 /* ---------- 对话框 ---------- */
@@ -617,15 +636,19 @@ QDialog {{ background: {C['canvas']}; }}
 #DialogBody {{ background: {C['card']}; }}
 QDialog#SeriesSettingsWindow, #SeriesSettingsWindow > #DialogBody {{ background: transparent; }}
 #SeriesSettingsContent, #SeriesSettingsScroll, #SeriesSettingsPage {{ background: {C['canvas']}; }}
-QFrame#SeriesSettingsCard {{ background: {C['card']}; border: 1px solid {C['card_border']}; border-radius: 8px; }}
+QFrame#SeriesSettingsCard {{
+    background: {C['card']}; border: 1px solid {C['card_border']}; border-radius: {METRICS['radius.card']}px;
+}}
 QFrame#SeriesSettingsFooter {{
     background: {C['card']}; border-top: 1px solid {C['line']};
-    border-bottom-left-radius: 9px; border-bottom-right-radius: 9px;
+    border-bottom-left-radius: {METRICS['radius.inner']}px;
+    border-bottom-right-radius: {METRICS['radius.inner']}px;
 }}
 QTabWidget#SeriesSettingsTabs::pane {{ border: none; border-top: 1px solid {C['card_border']}; }}
 QTabWidget#SeriesSettingsTabs QTabBar::tab {{
     background: transparent; border: 1px solid transparent; border-radius: 7px;
-    min-height: 30px; min-width: 48px; margin: 0 4px 5px 0; padding: 0 12px;
+    min-height: {METRICS['size.tabH'] - 2}px; min-width: {METRICS['size.tabW'] - 24}px;
+    margin: 0 4px 5px 0; padding: 0 12px;
     color: {C['ink']};
 }}
 QTabWidget#SeriesSettingsTabs[compact="true"] QTabBar::tab {{

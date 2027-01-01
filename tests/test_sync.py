@@ -955,7 +955,22 @@ class TestCorruptBlobNoSwitch(SyncTestBase):
         c1 = a.base_commit
 
         b, _ = self.new_client("b09", with_library=False)
-        b.pull()
+        destination = Path(b.config.credential_path)
+        replace = os.replace
+        busy = False
+
+        def busy_once(source, target):
+            nonlocal busy
+            if not busy and Path(target) == destination:
+                busy = True
+                raise PermissionError("测试：同步基线文件被短暂占用")
+            return replace(source, target)
+
+        with patch("os.replace", side_effect=busy_once):
+            b.pull()
+        self.assertTrue(busy)
+        self.assertEqual(b.base_commit, c1)
+        self.assertEqual(CredentialStore(destination).load()[normalize_server_url(self.server.base_url)]["baseCommit"], c1)
         before_manifest = self.manifest(b.data_dir)
         backups_before = len(self.backup_dirs(b.data_dir))
 

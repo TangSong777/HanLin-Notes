@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .dialogs import InputDialog, confirm
+from .hanlin_base import METRICS
 from .title_bar import FramelessDialog
 
 DEFAULT_SERVER = "https://sync.yanghanlin.cn"
@@ -203,7 +204,7 @@ class SyncDialog(OperationDialog):
         footer.addWidget(self.primary)
         shell.addWidget(action_bar)
         work = self.settings_work_area()
-        self.setFixedSize(min(500, work.width()), min(432, work.height()))
+        self.setFixedSize(min(METRICS["size.syncW"], work.width()), min(METRICS["size.syncH"], work.height()))
         factory = self._factory()
 
         def load_state():

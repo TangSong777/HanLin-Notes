@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
+
+from .file_io import write_atomic
 
 
 class Settings:
@@ -29,22 +29,8 @@ class Settings:
         return self
 
     def save(self) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
         text = json.dumps(self.data, ensure_ascii=False, indent=2)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.root, prefix=".settings-", suffix=".tmp", delete=False
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(text)
-            os.replace(temporary, self.path)
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        write_atomic(self.path, text.encode("utf-8"))
 
     # ---------------- 通用 ----------------
     def get(self, key: str, default=None):

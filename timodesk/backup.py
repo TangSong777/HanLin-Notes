@@ -12,6 +12,8 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+from .file_io import replace_retry, write_atomic
+
 KEEP = 7
 PREFIX = "hanlin-backup-"
 LEGACY_PREFIX = "timo-backup-"   # 旧版本留下的备份，仍然要能列出来
@@ -186,7 +188,7 @@ def due(lib, hours: int = 20) -> bool:
     return (time.time() - items[0]["mtime"].timestamp()) > hours * 3600
 
 
-def _carry_vault_settings(target: Path, source: Path) -> None:
+def _prepare_settings(target: Path, source: Path) -> bool:
     """把备份里的解析密码校验值带到目标库，只在目标还没有的时候。
 
     校验值（``vault_verify`` / ``vault_min_length``）存在 ``settings.json``，
@@ -194,72 +196,156 @@ def _carry_vault_settings(target: Path, source: Path) -> None:
     就变成解不开的死数据。只补 ``vault_`` 开头的键，用户的窗口位置、主题、
     排序等偏好不受影响。
     """
-    try:
-        incoming = json.loads(source.read_text("utf-8"))
-    except (OSError, ValueError):
-        return
+    if not source.is_file():
+        return False
+    incoming = json.loads(source.read_text("utf-8"))
     if not isinstance(incoming, dict):
-        return
+        raise ValueError("备份的设置格式无效")
     wanted = {k: v for k, v in incoming.items() if k.startswith("vault_")}
     if not wanted:
-        return
+        return False
     try:
         current = json.loads(target.read_text("utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         current = {}
     if not isinstance(current, dict):
-        current = {}
+        raise ValueError("本机设置格式无效")
     if any(key in current for key in wanted):
-        return   # 目标已经有自己的解析密码，不能覆盖
+        return False
     current.update(wanted)
-    try:
-        target.write_text(
-            json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except OSError:
-        pass
+    write_atomic(source, json.dumps(current, ensure_ascii=False, indent=2).encode("utf-8"))
+    return True
 
 
-def restore(lib, src: Path) -> None:
-    """用备份覆盖当前库；覆盖前先给现状也留一份。"""
-    create(lib, stamp=datetime.now().strftime("%Y%m%d-%H%M%S") + "-before-restore")
-    with tempfile.TemporaryDirectory() as td:
-        with zipfile.ZipFile(src) as z:
-            for info in z.infolist():
-                name = info.filename
-                if name.startswith("/") or ".." in Path(name).parts:
-                    continue
-                z.extract(info, td)
-        tmp = Path(td)
-        libjson = tmp / "library.json"
-        if not libjson.exists():
-            raise ValueError("备份里没有 library.json")
-        # 清单跟着备份走：加密库的备份要还原清单，未加密的备份则必须把
-        # 目标残留的旧清单去掉，否则会拿旧清单去解新写入的明文
-        src_manifest = tmp / "vault.json"
-        target_manifest = lib.root / "vault.json"
-        if src_manifest.exists():
-            shutil.copy2(src_manifest, target_manifest)
-        else:
-            target_manifest.unlink(missing_ok=True)
-        lib.vault = type(lib.vault)(lib.root)
-        _carry_vault_settings(lib.root / "settings.json", tmp / "settings.json")
-        notes = lib.root / "notes"
-        if notes.exists():
-            shutil.rmtree(notes)
-        notes.mkdir(parents=True, exist_ok=True)
-        src_notes = tmp / "notes"
-        if src_notes.exists():
-            for p in src_notes.glob("*.md"):
-                shutil.copy2(p, notes / p.name)
-        src_hist = tmp / "history"
-        if src_hist.exists():  # 备份里有历史版本就一并还原
-            hist = lib.root / "history"
-            if hist.exists():
-                shutil.rmtree(hist)
-            shutil.copytree(src_hist, hist)
-        attachments = tmp / "attachments"
-        if attachments.is_dir():
-            shutil.copytree(attachments, lib.root / "attachments", dirs_exist_ok=True)
-        shutil.copy2(libjson, lib.json_path)
+def recover_index(lib, src: Path) -> None:
+    """启动时只修复损坏的索引。备份必须与当前库的正文逐一对应。"""
+    if not lib.broken_index:
+        raise ValueError("当前索引未确认为损坏")
+    with zipfile.ZipFile(src) as archive:
+        raw = archive.read("library.json")
+    data = lib.vault.open_bytes(raw, "library.json")
+    _, notes = lib.index_records(json.loads(data.decode("utf-8")))
+    expected = {f"{nid}.md" for nid in notes}
+    present = {name for name in os.listdir(lib.notes_dir) if name.lower().endswith(".md")}
+    if present != expected:
+        raise ValueError("备份与现有笔记的数量或标识不同")
+    if lib.json_path.read_bytes() != lib.broken_index.read_bytes():
+        raise ValueError("索引已发生变化，请重新读取")
+    lib._dump(lib.json_path, data)
     lib.load()
+    if lib.load_error:
+        raise OSError("恢复后的索引仍无法读取")
+
+
+_RESTORE_ENTRIES = ("notes", "history", "attachments", "settings.json", "vault.json", "library.json")
+
+
+def _rollback(root: Path, work: Path) -> None:
+    """从同卷暂存区逆序归位。中途再失败时保留记录，重启时可以继续。"""
+    journal = work / "pending.json"
+    changes = json.loads(journal.read_text("utf-8"))
+    if (not isinstance(changes, dict) or "library.json" not in changes
+            or any(k not in _RESTORE_ENTRIES or type(v) is not bool for k, v in changes.items())):
+        raise ValueError("恢复记录无效，请保留笔记库与暂存目录")
+    for name, existed in reversed(changes.items()):
+        old, new, target = work / "old" / name, work / "new" / name, root / name
+        if existed and not old.exists():
+            continue
+        if not new.exists() and target.exists():
+            replace_retry(target, new)
+        if existed:
+            replace_retry(old, target)
+    journal.unlink()
+
+
+def recover_interrupted(root: Path) -> None:
+    """单实例启动时，在读取设置、解锁或打开索引之前回退未提交的手动恢复。"""
+    for work in root.glob(".hanlin-restore-*"):
+        if _is_link(work.lstat()) or not (work / "pending.json").is_file():
+            continue
+        if any(_is_link((work / name).lstat()) for name in ("old", "new", "pending.json")):
+            raise OSError("恢复暂存路径发生变化，请检查笔记库")
+        _rollback(root, work)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _prepare_attachments(current: Path, target: Path) -> None:
+    """完整备份覆盖同名附件，本地独有附件随目录一起切换。"""
+    if not current.is_dir():
+        return
+    if _is_link(current.lstat()):
+        raise OSError("无法恢复到链接目录")
+    for file in current.iterdir():
+        if _is_link(file.lstat()):
+            raise OSError("附件目录包含链接，请先检查")
+        dest = target / file.name
+        if file.is_dir():
+            dest.mkdir(exist_ok=True)
+            _prepare_attachments(file, dest)
+        elif not dest.exists():
+            shutil.copy2(file, dest)
+
+
+def restore(lib, src: Path, *, unlock=None) -> bool:
+    """完整读取备份后再切换。用户取消解锁时返回 False。"""
+    from .store import Library
+
+    root = lib.root.resolve()
+    work = Path(tempfile.mkdtemp(prefix=".hanlin-restore-", dir=root))
+    stage = work / "new"
+    old = work / "old"
+    journal = work / "pending.json"
+    staged = Library(stage)
+    try:
+        stage.mkdir()
+        old.mkdir()
+        with zipfile.ZipFile(src) as archive:
+            for info in archive.infolist():
+                path = Path(info.filename)
+                if (not path.parts or path.anchor or ".." in path.parts
+                        or path.parts[0] not in _RESTORE_ENTRIES):
+                    continue
+                archive.extract(info, stage)
+        if not staged.json_path.is_file():
+            raise ValueError("备份里没有 library.json")
+        names = {"notes", "library.json", "vault.json"}
+        if (stage / "history").is_dir():
+            names.add("history")
+        if staged.attachments_dir.is_dir():
+            _prepare_attachments(lib.attachments_dir, staged.attachments_dir)
+            names.add("attachments")
+        if _prepare_settings(root / "settings.json", stage / "settings.json"):
+            names.add("settings.json")
+        encrypted = staged.vault.enabled()
+        if encrypted and not staged.vault.reuse_unlock(lib.vault):
+            if unlock is None:
+                raise ValueError("请先解锁备份的整库密码")
+            if not unlock(staged.vault):
+                return False
+        staged.load()
+        if staged.load_error or staged.bad_files:
+            raise ValueError("备份的索引或正文不完整，请选择另一份备份")
+
+        create(lib, stamp=datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-before-restore")
+        changes = {name: (root / name).exists() for name in _RESTORE_ENTRIES if name in names}
+        write_atomic(journal, json.dumps(changes).encode())
+        try:
+            for name, existed in changes.items():
+                if existed:
+                    replace_retry(root / name, old / name)
+                if (stage / name).exists():
+                    replace_retry(stage / name, root / name)
+            journal.unlink()
+        except BaseException:
+            try:
+                _rollback(root, work)
+            except Exception:
+                lib.load_error = "笔记库恢复未完成，请重新启动后继续回退。"
+                raise
+            raise
+        lib.adopt_restored(staged)
+        return True
+    finally:
+        staged.vault.lock()
+        if not journal.exists():
+            shutil.rmtree(work, ignore_errors=True)

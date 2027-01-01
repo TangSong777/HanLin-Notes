@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
 )
 
 from ..secrets import MIN_LENGTH, SecretError
+from .hanlin_base import METRICS
 from .title_bar import FramelessDialog, app_icon
 from .visuals import glyph
 
@@ -34,7 +35,7 @@ def _button(text: str, name: str = "Plain") -> QPushButton:
     b = QPushButton(text)
     b.setObjectName(name)
     b.setCursor(Qt.PointingHandCursor)
-    b.setMinimumHeight(36)
+    b.setMinimumHeight(METRICS["size.buttonH"])
     return b
 
 
@@ -306,11 +307,11 @@ class InputDialog(FramelessDialog):
         row.setSpacing(8)
         row.addStretch(1)
         b_cancel = _button("取消")
-        b_cancel.setMinimumWidth(84)
+        b_cancel.setMinimumWidth(METRICS["size.buttonW"])
         b_cancel.setAutoDefault(False)
         b_cancel.clicked.connect(self.reject)
         b_ok = _button("确定", "Primary")
-        b_ok.setMinimumWidth(84)
+        b_ok.setMinimumWidth(METRICS["size.buttonW"])
         b_ok.setDefault(True)
         b_ok.clicked.connect(self._ok)
         row.addWidget(b_cancel)
@@ -374,6 +375,7 @@ class VaultDialog(FramelessDialog):
         if mode in (self.MODE_UNLOCK, self.MODE_CHANGE):
             lay.addWidget(QLabel("当前解析密码", objectName="FieldLabel"))
             self.old_edit = QLineEdit()
+            self.old_edit.setAccessibleName("当前解析密码")
             self.old_edit.setEchoMode(QLineEdit.Password)
             self.old_edit.setPlaceholderText("输入解析密码")
             lay.addWidget(self.old_edit)
@@ -381,11 +383,13 @@ class VaultDialog(FramelessDialog):
         if mode in (self.MODE_CREATE, self.MODE_CHANGE):
             lay.addWidget(QLabel("新的解析密码", objectName="FieldLabel"))
             self.new_edit = QLineEdit()
+            self.new_edit.setAccessibleName("新的解析密码")
             self.new_edit.setEchoMode(QLineEdit.Password)
             self.new_edit.setPlaceholderText(f"至少 {MIN_LENGTH} 位，别和别处重复")
             lay.addWidget(self.new_edit)
             lay.addWidget(QLabel("再输一次", objectName="FieldLabel"))
             self.confirm_edit = QLineEdit()
+            self.confirm_edit.setAccessibleName("确认新的解析密码")
             self.confirm_edit.setEchoMode(QLineEdit.Password)
             lay.addWidget(self.confirm_edit)
             tip = QLabel(
@@ -405,11 +409,11 @@ class VaultDialog(FramelessDialog):
         row.setSpacing(8)
         row.addStretch(1)
         b_cancel = _button("取消")
-        b_cancel.setMinimumWidth(84)
+        b_cancel.setMinimumWidth(METRICS["size.buttonW"])
         b_cancel.setAutoDefault(False)
         b_cancel.clicked.connect(self.reject)
         b_ok = _button("确定", "Primary")
-        b_ok.setMinimumWidth(84)
+        b_ok.setMinimumWidth(METRICS["size.buttonW"])
         b_ok.setDefault(True)
         b_ok.clicked.connect(self._ok)
         row.addWidget(b_cancel)
@@ -561,6 +565,7 @@ class BackupDialog(FramelessDialog):
 
     def _restore(self):
         from .. import backup
+        from ..app import _unlock_data_vault
 
         item = self.list.currentItem()
         if item is None:
@@ -569,7 +574,8 @@ class BackupDialog(FramelessDialog):
         if not confirm(self, "恢复备份", "当前库会被这份备份覆盖（覆盖前会先备份一次现状）。\n确定继续吗？", "恢复"):
             return
         try:
-            backup.restore(self.lib, path)
+            if not backup.restore(self.lib, path, unlock=_unlock_data_vault):
+                return
         except Exception as e:
             error(self, "恢复失败", str(e))
             return
@@ -613,8 +619,8 @@ class SettingsDialog(FramelessDialog):
         self.theme_changed = False
         self._orig_theme = theme_mode or "light"
         work_area = self.settings_work_area()
-        width = max(1, min(600, work_area.width()))
-        self.setFixedSize(width, max(1, min(454, work_area.height())))
+        width = max(1, min(METRICS["size.settingsW"], work_area.width()))
+        self.setFixedSize(width, max(1, min(METRICS["size.settingsH"], work_area.height())))
 
         lay = QVBoxLayout(self.body)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -657,14 +663,14 @@ class SettingsDialog(FramelessDialog):
             caption = QLabel(label, objectName="SettingName")
             caption.setBuddy(widget)
             widget.setAccessibleName(label)
-            if wide or width < 390:
+            if wide or width < METRICS["size.formStack"]:
                 layout.addWidget(caption)
                 layout.addWidget(widget)
             else:
                 row = QHBoxLayout()
                 row.setSpacing(12)
                 row.addWidget(caption, 1)
-                widget.setFixedWidth(224)
+                widget.setFixedWidth(METRICS["size.fieldW"])
                 row.addWidget(widget)
                 layout.addLayout(row)
 
@@ -693,12 +699,12 @@ class SettingsDialog(FramelessDialog):
         )
         field(reading, "正文字体", self.cmb_font)
         self.spin_font_size = SettingsSpinBox()
-        self.spin_font_size.setRange(12, 28)
+        self.spin_font_size.setRange(METRICS["settings.size.min"], METRICS["settings.size.max"])
         self.spin_font_size.setSuffix(" px")
         try:
-            size = int(settings.get("reading_size", 16))
+            size = int(settings.get("reading_size", METRICS["settings.size.default"]))
         except (TypeError, ValueError, OverflowError):
-            size = 16
+            size = METRICS["settings.size.default"]
         self.spin_font_size.setValue(size)
         field(reading, "正文字号", self.spin_font_size)
         appearance.addStretch(1)
@@ -806,14 +812,14 @@ class SettingsDialog(FramelessDialog):
         btns.setSpacing(8)
         btns.addStretch(1)
         cancel = _button("取消")
-        cancel.setMinimumWidth(84)
-        cancel.setFixedHeight(36)
+        cancel.setMinimumWidth(METRICS["size.buttonW"])
+        cancel.setFixedHeight(METRICS["size.buttonH"])
         cancel.setAutoDefault(False)
         cancel.clicked.connect(self.reject)
         btns.addWidget(cancel)
         done = _button("保存", "Primary")
-        done.setMinimumWidth(84)
-        done.setFixedHeight(36)
+        done.setMinimumWidth(METRICS["size.buttonW"])
+        done.setFixedHeight(METRICS["size.buttonH"])
         done.setDefault(True)
         done.clicked.connect(self.accept)
         btns.addWidget(done)
@@ -940,7 +946,7 @@ class AboutDialog(FramelessDialog):
         path.setMinimumWidth(10)
         bottom.addWidget(path, 1)
         btn = _button("关闭", "Primary")
-        btn.setMinimumWidth(84)
+        btn.setMinimumWidth(METRICS["size.buttonW"])
         btn.setDefault(True)
         btn.clicked.connect(self.accept)
         bottom.addWidget(btn)

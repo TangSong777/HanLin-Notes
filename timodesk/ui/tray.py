@@ -18,9 +18,11 @@ def _native_visible(widget):
 
 
 class TrayIcon(QSystemTrayIcon):
-    window_shown = pyqtSignal()
-
     """托盘图标：左键唤出主窗口，右键展开菜单。"""
+
+    window_shown = pyqtSignal()
+    open_requested = pyqtSignal()
+    quit_requested = pyqtSignal()
 
     def __init__(self, window, parent=None):
         super().__init__(app_icon(), parent)
@@ -50,10 +52,16 @@ class TrayIcon(QSystemTrayIcon):
         menu.addAction(act_quit)
 
         def refresh_menu():
-            visible = self.window.isVisible() and not self.window.isMinimized()
-            act_show.setText("隐藏窗口" if visible else "显示窗口")
+            ready = self.window is not None
+            act_new.setVisible(ready)
+            act_settings.setVisible(ready)
+            visible = ready and self.window.isVisible() and not self.window.isMinimized()
+            label = "隐藏窗口" if visible else "显示窗口"
+            act_show.setText(label if ready else "打开笔记库")
             act_show.setData("eye-off" if visible else "eye")
 
+        self._refresh_menu = refresh_menu
+        refresh_menu()
         menu.aboutToShow.connect(refresh_menu)
 
         if sys.platform != "win32":
@@ -62,6 +70,10 @@ class TrayIcon(QSystemTrayIcon):
         self.activated.connect(self._on_activated)
 
     # ---------------- 行为 ----------------
+    def attach_window(self, window):
+        self.window = window
+        self._refresh_menu()
+
     def _on_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             self.show_window()
@@ -75,6 +87,7 @@ class TrayIcon(QSystemTrayIcon):
     def show_window(self):
         w = self.window
         if w is None:
+            self.open_requested.emit()
             return False
         if w.isMinimized():
             w.setWindowState(w.windowState() & ~Qt.WindowMinimized)
@@ -90,7 +103,7 @@ class TrayIcon(QSystemTrayIcon):
         return _native_visible(target) if sys.platform == "win32" else target.isVisible()
 
     def toggle_window(self):
-        if self.window.isVisible() and not self.window.isMinimized():
+        if self.window is not None and self.window.isVisible() and not self.window.isMinimized():
             self.window.hide()
         else:
             self.show_window()
@@ -116,17 +129,19 @@ class TrayIcon(QSystemTrayIcon):
 
     def quit_app(self):
         w = self.window
-        if w is not None:
-            if QApplication.activeModalWidget() is not None:
-                return
-            if getattr(w, "autosync", None) is not None and w.autosync.running():
-                self.show_window()
-                w._toast("后台同步正在运行，请完成后再退出。")
-                return
-            w._quitting = True
-            if not w.close():
-                w._quitting = False
-                self.show_window()
-                return
+        if QApplication.activeModalWidget() is not None:
+            return
+        if w is None:
+            self.quit_requested.emit()
+            return
+        if getattr(w, "autosync", None) is not None and w.autosync.running():
+            self.show_window()
+            w._toast("后台同步正在运行，请完成后再退出。")
+            return
+        w._quitting = True
+        if not w.close():
+            w._quitting = False
+            self.show_window()
+            return
         self.hide()
         QApplication.quit()

@@ -20,6 +20,7 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget
 
+from .hanlin_base import METRICS
 from .motion import BASE, fade_in, enabled as motion_enabled
 from .theme import C
 
@@ -30,11 +31,11 @@ HTLEFT, HTRIGHT, HTTOP = 10, 11, 12
 HTTOPLEFT, HTTOPRIGHT = 13, 14
 HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT = 15, 16, 17
 
-RESIZE_BORDER = 7  # 直边可缩放宽度（逻辑像素）
+RESIZE_BORDER = METRICS["size.grip"]  # 直边可缩放宽度（逻辑像素）
 RESIZE_CORNER = 22  # 靠近两边交界处时优先斜向缩放
 
-WINDOW_RADIUS = 11  # 窗口圆角
-WINDOW_BORDER = 2  # 描边向内绘制
+WINDOW_RADIUS = METRICS["radius.window"]  # 窗口圆角
+WINDOW_BORDER = METRICS["size.frame"]  # 描边向内绘制
 
 
 def _base_dir() -> Path:
@@ -106,9 +107,9 @@ class TitleBar(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 10, 0)
         lay.setSpacing(12)
-        brand = QWidget()
-        brand.setFixedWidth(213)
-        identity = QHBoxLayout(brand)
+        self.brand = QWidget()
+        self.brand.setFixedWidth(METRICS["size.rail"] - METRICS["size.stroke"])
+        identity = QHBoxLayout(self.brand)
         identity.setContentsMargins(24, 0, 10, 0)
         identity.setSpacing(9)
         icon = QLabel(objectName="TitleIcon")
@@ -117,7 +118,7 @@ class TitleBar(QWidget):
         identity.addWidget(icon)
         identity.addWidget(QLabel("寒淋笔记", objectName="TitleBrand"))
         identity.addStretch(1)
-        lay.addWidget(brand)
+        lay.addWidget(self.brand)
         lay.addSpacing(12)
         lay.addWidget(commands, 1)
         lay.addSpacing(4)
@@ -138,6 +139,7 @@ class TitleBar(QWidget):
         b = QToolButton(objectName=name)
         b.setText(text)
         b.setToolTip(tip)
+        b.setAccessibleName(tip)
         b.setFixedSize(32, 32)
         b.setCursor(Qt.ArrowCursor)
         b.clicked.connect(slot)
@@ -153,7 +155,9 @@ class TitleBar(QWidget):
 
     def sync_max_button(self):
         self.btn_max.setText("❐" if self.win.isMaximized() else "□")
-        self.btn_max.setToolTip("向下还原" if self.win.isMaximized() else "最大化")
+        title = "向下还原" if self.win.isMaximized() else "最大化"
+        self.btn_max.setToolTip(title)
+        self.btn_max.setAccessibleName(title)
 
     # ---------- 拖动 ----------
 
@@ -212,6 +216,8 @@ class DialogTitleBar(QWidget):
         lay.addStretch(1)
         self.btn_close = QToolButton(objectName="DialogClose")
         self.btn_close.setText("✕")
+        self.btn_close.setAccessibleName("关闭")
+        self.btn_close.setToolTip("关闭（Esc）")
         self.btn_close.setFixedSize(30, 24)
         self.btn_close.setCursor(Qt.ArrowCursor)
         self.btn_close.clicked.connect(self.dlg.reject)
@@ -252,13 +258,13 @@ class FramelessDialog(QDialog):
             self.setAttribute(Qt.WA_TranslucentBackground, True)
             self.setWindowIcon(app_icon())
             self._bar.setObjectName("SeriesSettingsTitleBar")
-            self._bar.setFixedHeight(46)
+            self._bar.setFixedHeight(METRICS["size.caption"])
             self._bar.layout().setSpacing(8)
             icon = QLabel()
-            icon.setFixedSize(26, 26)
-            icon.setPixmap(self.windowIcon().pixmap(self.windowHandle(), QSize(26, 26)))
+            mark = METRICS["size.mark"]
+            icon.setFixedSize(mark, mark)
+            icon.setPixmap(self.windowIcon().pixmap(self.windowHandle(), QSize(mark, mark)))
             self._bar.layout().insertWidget(0, icon)
-            self._bar.btn_close.setToolTip("关闭（Esc）")
 
     def settings_work_area(self):
         parent = self.parentWidget()

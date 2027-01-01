@@ -84,6 +84,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from PyQt5.QtCore import QLockFile
 
+from .file_io import replace_retry
 from .store import Library
 from .transfer import file_digest, stream_digest
 
@@ -1104,7 +1105,7 @@ class CredentialStore:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(str(tmp_path), str(self.path))
+            replace_retry(tmp_path, self.path)
             tmp_path = None
         except OSError as exc:
             raise SyncError(f"写入凭据文件失败：{exc}", code="credential_save_failed") from exc
@@ -2864,7 +2865,7 @@ class SyncClient:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(str(tmp), str(path))
+        replace_retry(tmp, path)
 
     def _read_state(self) -> dict[str, Any] | None:
         path = self._state_path()

@@ -3,82 +3,52 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from PyQt5.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, QVariantAnimation
-from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PyQt5.QtCore import QByteArray, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, QVariantAnimation
+from PyQt5.QtGui import QIcon, QPainter, QPixmap
+from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QLabel, QStackedWidget, QWidget
 
+from .hanlin_base import ICONS, METRICS
 from .motion import FAST, enabled as motion_enabled
 from .theme import C
 
 
-# 图形绘制在统一的 16 × 16 网格上。
-_STROKES = {
-    "all": (((6, 6), (11, 6)), ((6, 9), (11, 9)), ((6, 12), (9, 12))),
-    "archived": (((2, 6), (14, 6)), ((6, 9), (10, 9))),
-    "trash": (((2.5, 4.5), (13.5, 4.5)), ((6, 4.5), (6, 2.5), (10, 2.5), (10, 4.5)),
-              ((4, 5), (5, 13.5), (11, 13.5), (12, 5)), ((7, 7), (7.2, 11)), ((9.3, 7), (9.1, 11))),
-    "folder": (((2, 12.5), (2, 4), (6.5, 4), (8, 6), (14, 6), (14, 12.5), (2, 12.5)),),
-    "back": (((8, 3.5), (3.5, 8), (8, 12.5)), ((4, 8), (13.5, 8))),
-    "add": (((8, 3), (8, 13)), ((3, 8), (13, 8))),
-    "chevron-up": (((4.5, 9.5), (8, 6), (11.5, 9.5)),),
-    "close": (((4, 4), (12, 12)), ((12, 4), (4, 12))),
-    "chevron": (((4.5, 6.5), (8, 10), (11.5, 6.5)),),
-    "sort": (((3, 4), (13, 4)), ((3, 8), (10, 8)), ((3, 12), (7, 12))),
-    "select": (((5, 8), (7, 10), (11, 6)),),
-    "search": (((10.5, 10.5), (14, 14)),),
-    "lock": (((5, 8), (5, 6), (6, 4), (10, 4), (11, 6), (11, 8)),),
-    "article": (((4, 2), (10, 2), (13, 5), (13, 14), (4, 14), (4, 2)),
-                ((10, 2), (10, 5), (13, 5)), ((6, 8), (11, 8)), ((6, 11), (11, 11))),
-    "note": (((5, 6), (11, 6)), ((5, 9), (10, 9))),
-    "gallery": (((3, 11), (6.5, 7.5), (9, 10), (11, 8), (13, 10)),),
-    "account": (((8.5, 7.5), (13.5, 7.5), (13.5, 10.5)), ((11, 8), (11, 10))),
-    "link": (((6, 5), (8, 3), (11.5, 3), (13, 4.5), (13, 7), (10.5, 9.5)),
-             ((5.5, 6.5), (3, 9), (3, 11.5), (4.5, 13), (8, 13), (10, 11)), ((6, 10), (10, 6))),
-    "date": (((5.5, 2), (5.5, 5)), ((10.5, 2), (10.5, 5)), ((3, 7), (13, 7))),
-    "pin": (((6, 2), (10, 2), (9.5, 6), (12, 9), (4, 9), (6.5, 6), (6, 2)),
-            ((8, 9), (8, 14))),
-    "clock": (((8, 4.5), (8, 8), (10.5, 9.2)),),
-    "attention": (((8, 4.5), (8, 8.5)), ((8, 11.5), (8, 11.6))),
-    "settings": (((3, 4), (13, 4)), ((3, 8), (13, 8)), ((3, 12), (13, 12)),
-                 ((6, 2.5), (6, 5.5)), ((10, 6.5), (10, 9.5)), ((7.5, 10.5), (7.5, 13.5))),
-    "eye": (((2, 8), (5, 5), (8, 4), (11, 5), (14, 8), (11, 11), (8, 12), (5, 11), (2, 8)),),
-    "eye-off": (((2, 8), (5, 5), (8, 4), (11, 5), (14, 8), (11, 11), (8, 12), (5, 11), (2, 8)),
-                ((3, 3), (13, 13))),
-    "exit": (((7, 3), (3, 3), (3, 13), (7, 13)), ((6, 8), (14, 8)), ((11, 5), (14, 8), (11, 11))),
-}
-_BOXES = {
-    "all": (3.5, 2, 10, 12),
-    "archived": (2.5, 3, 11, 10),
-    "select": (2.5, 2.5, 11, 11),
-    "lock": (4, 8, 8, 5.5),
-    "note": (2.5, 2.5, 11, 11),
-    "gallery": (2.5, 3, 11, 10),
-    "date": (2.5, 3.5, 11, 10),
-}
-_ELLIPSES = {
-    "eye": (6.5, 6.5, 3, 3),
-    "search": (2.5, 2.5, 9, 9),
-    "account": (2.5, 4.5, 6, 6),
-    "gallery": (9.5, 5.3, 0.8, 0.8),
-    "clock": (2.3, 2.3, 11.4, 11.4),
-    "attention": (2, 2, 12, 12),
+_ICON_NAMES = {
+    "all": "book",
+    "archived": "archive",
+    "back": "left",
+    "add": "plus",
+    "article": "file",
+    "note": "words",
+    "gallery": "image",
+    "account": "lock",
+    "date": "calendar",
+    "chevron-up": "chevron",
+    "attention": "info",
 }
 
 
-@lru_cache(maxsize=96)
+@lru_cache(maxsize=128)
+def glyph_renderer(name: str, color: str) -> QSvgRenderer:
+    """工作台和托盘共用 Base 路径，旧笔记类型保留通用文档图标。"""
+    path = ICONS.get(_ICON_NAMES.get(name, name), ICONS["file"])
+    transform = ' transform="rotate(180 7 7)"' if name in ("chevron-up", "attention") else ""
+    data = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14">'
+        f'<path d="{path}"{transform} stroke="{color}" stroke-width="{METRICS["size.pen"]}" '
+        'stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>'
+    )
+    return QSvgRenderer(QByteArray(data.encode("ascii")))
+
+
+@lru_cache(maxsize=256)
 def _glyph_image(name: str, color: str) -> QPixmap:
-    image = QPixmap(32, 32)
+    size = METRICS["size.icon"]
+    image = QPixmap((size + 2) * 2, (size + 2) * 2)
     image.setDevicePixelRatio(2)
     image.fill(Qt.transparent)
     painter = QPainter(image)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setPen(QPen(QColor(color), 1.22, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    if name in _BOXES:
-        painter.drawRoundedRect(QRectF(*_BOXES[name]), 1.4, 1.4)
-    if name in _ELLIPSES:
-        painter.drawEllipse(QRectF(*_ELLIPSES[name]))
-    for path in _STROKES.get(name, ()):
-        painter.drawPolyline(QPolygonF([QPointF(*point) for point in path]))
+    glyph_renderer(name, color).render(painter, QRectF(1, 1, size, size))
     painter.end()
     return image
 
@@ -116,7 +86,7 @@ class WorkspaceStack(QStackedWidget):
         super().__init__(parent)
         self._snapshot = None
         self._animation = QVariantAnimation(self)
-        self._animation.setDuration(160)
+        self._animation.setDuration(METRICS["motion.move"])
         self._animation.setStartValue(0.0)
         self._animation.setEndValue(1.0)
         self._animation.setEasingCurve(QEasingCurve.OutCubic)
